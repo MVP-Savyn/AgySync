@@ -1,0 +1,20 @@
+# Rust / Cargo
+/target
+Cargo.lock
+
+# Frontend / Node / Tauri
+node_modules/
+apps/agysync-gui/dist/
+apps/agysync-gui/src-tauri/target/
+apps/agysync-gui/src-tauri/gen/
+apps/agysync-gui/src-tauri/binaries/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+*.swp
+.env
+.env.*

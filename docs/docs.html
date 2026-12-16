@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgySync // Documentación</title>
+  <link rel="icon" type="image/png" href="favicon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-theme="cyber">
+  <div class="ambient-light light-top-left" aria-hidden="true"></div>
+  <div class="ambient-light light-mid-right" aria-hidden="true"></div>
+
+  <nav class="top-nav">
+    <div class="nav-left">
+      <a href="index.html" class="nav-pill">
+        <img src="https://github.com/MVP-Savyn.png" alt="MVP-Savyn" class="avatar-img" onerror="this.style.display='none'" />
+        <span>← Volver a AgySync</span>
+      </a>
+    </div>
+    <div class="nav-right">
+      <a href="https://github.com/MVP-Savyn/AgySync/releases/latest" target="_blank" rel="noopener" class="nav-pill nav-pill-ghost">
+        <span>Última Release</span>
+      </a>
+    </div>
+  </nav>
+
+  <div class="docs-layout">
+    <aside class="docs-sidebar">
+      <div class="docs-side-title">Documentación</div>
+      <a href="#doc-start" class="docs-side-link active">Cómo funciona</a>
+      <a href="#doc-companion" class="docs-side-link">Modo junto a Antigravity</a>
+      <a href="#doc-projects" class="docs-side-link">Traslado de proyectos</a>
+      <a href="#doc-privacy" class="docs-side-link">Privacidad y Vault</a>
+      <a href="#doc-cli" class="docs-side-link">Comandos CLI</a>
+    </aside>
+
+    <main class="docs-main">
+      <section class="docs-card" id="doc-start">
+        <h1>Documentación de AgySync</h1>
+        <p>AgySync mantiene sincronizados tu contexto de Antigravity (memoria, reglas, skills y resúmenes de conversaciones) y tus proyectos locales entre Windows, Linux y macOS usando un repositorio <strong>privado</strong> en tu propia cuenta de GitHub.</p>
+      </section>
+
+      <section class="docs-card" id="doc-companion">
+        <h2>Arranque automático junto a Antigravity</h2>
+        <p>No hace falta activar AgySync en el arranque del sistema operativo. Al completar el asistente inicial, AgySync registra dos ganchos ligeros en <code>~/.gemini/config/hooks.json</code>:</p>
+        <ul>
+          <li><strong>SessionStart:</strong> descarga los últimos cambios de memoria y despierta la app en segundo plano (bandeja del sistema) en modo silencioso.</li>
+          <li><strong>Stop:</strong> marca proyectos modificados, guarda tu memoria en el Vault y envía subidas pendientes mediante un worker desacoplado.</li>
+          <li><strong>Cierre limpio:</strong> cuando cierras Antigravity y terminan las subidas pendientes, el icono de bandeja se cierra automáticamente.</li>
+        </ul>
+      </section>
+
+      <section class="docs-card" id="doc-projects">
+        <h2>Traslado de proyectos multi-SO</h2>
+        <ul>
+          <li>Empaquetado streaming multihilo con <code>tar + zstdmt</code> excluyendo <code>node_modules/</code>, <code>target/</code>, <code>.venv/</code> y cachés pesadas.</li>
+          <li>Proyectos hasta <strong>10 GB</strong> se almacenan en GitHub Private Releases (troceado automático cada 1,900 MiB con verificación SHA-256).</li>
+          <li>Retención segura por sistema operativo: nunca borra la versión previa hasta confirmar el SHA-256 y el push de <code>transfers.json</code>.</li>
+          <li>Al descargar un proyecto que ya existe localmente, se actualiza <strong>en su propia carpeta</strong> preservando dependencias del SO destino.</li>
+        </ul>
+      </section>
+
+      <section class="docs-card" id="doc-privacy">
+        <h2>Privacidad y patrón Vault aislado</h2>
+        <ul>
+          <li>El repositorio sincronizado (<code>antigravity-memory-sync</code>) es siempre <strong>privado</strong> (verificado y forzado automáticamente mediante la API de GitHub).</li>
+          <li>Jamás se inicializa <code>.git</code> dentro de <code>~/.gemini/antigravity/</code>. Todo se procesa en <code>~/.agysync/vault</code> con escritura atómica.</li>
+          <li>El sanitizador redacta automáticamente claves API, tokens y bloques PEM antes de cada commit en el Vault.</li>
+        </ul>
+      </section>
+
+      <section class="docs-card" id="doc-cli">
+        <h2>Comandos CLI útiles</h2>
+        <ul>
+          <li><code>agysync-cli status</code> — Muestra estado de sincronización, autenticación y cola.</li>
+          <li><code>agysync-cli sync</code> — Fuerza una sincronización completa de memoria.</li>
+          <li><code>agysync-cli projects list</code> — Lista todos los proyectos locales detectados.</li>
+          <li><code>agysync-cli bundle push --all --detached</code> — Sube proyectos modificados en segundo plano.</li>
+          <li><code>agysync-cli doctor</code> — Diagnóstico rápido del entorno.</li>
+        </ul>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

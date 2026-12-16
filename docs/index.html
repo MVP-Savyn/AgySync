@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgySync // Sincroniza tu Memoria y Proyectos de Antigravity entre Windows, Linux y macOS</title>
+  <link rel="icon" type="image/png" href="favicon.png" />
+  <meta name="description" content="Sincronización automática y 100% privada de tu memoria, contexto y proyectos de Antigravity entre Windows, Linux y macOS. Arranque automático junto a Antigravity, compresión zstd multihilo y almacenamiento privado en tu GitHub." />
+  <meta property="og:title" content="AgySync // Tu Memoria y Proyectos de Antigravity en Cualquier Ordenador" />
+  <meta property="og:description" content="Sigue trabajando en otro sistema operativo exactamente donde lo dejaste. 100% gratis, privado en tu GitHub y sin procesos al arrancar tu PC." />
+  <meta property="og:type" content="website" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-theme="cyber">
+  <!-- Fondo animado interactivo -->
+  <div class="bg-canvas-wrap active" id="bgCanvasWrap" aria-hidden="true">
+    <canvas id="bgCanvas"></canvas>
+    <div class="bg-canvas-overlay"></div>
+  </div>
+
+  <div class="ambient-light light-top-left" aria-hidden="true"></div>
+  <div class="ambient-light light-mid-right" aria-hidden="true"></div>
+  <div class="ambient-light light-bottom-center" aria-hidden="true"></div>
+
+  <!-- NAVEGACIÓN STICKY -->
+  <nav class="top-nav">
+    <div class="nav-left">
+      <a href="https://github.com/MVP-Savyn" target="_blank" rel="noopener" class="nav-pill" title="Perfil de GitHub de MVP-Savyn">
+        <img src="https://github.com/MVP-Savyn.png" alt="MVP-Savyn" class="avatar-img" onerror="this.style.display='none'" />
+        <span>MVP-Savyn</span>
+      </a>
+      <a href="#sec-install" class="nav-pill nav-pill-ghost">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span>Instalación</span>
+      </a>
+      <a href="#sec-architecture" class="nav-pill nav-pill-ghost">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18"/></svg>
+        <span>Arquitectura</span>
+      </a>
+      <a href="docs.html" class="nav-pill nav-pill-ghost">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        <span>Documentación</span>
+      </a>
+    </div>
+
+    <div class="nav-right">
+      <div class="anim-widget">
+        <button type="button" class="btn-animar active" id="btnAnimar" title="Activar / Desactivar fondo animado">
+          <span>Fondo</span>
+        </button>
+        <div class="circles-tray open" id="circlesTray" role="group" aria-label="Selector de ambiente">
+          <button type="button" class="circle-btn active" data-theme="cyber" title="Ambiente Ciber Azul"></button>
+          <button type="button" class="circle-btn" data-theme="amber" title="Ambiente Ámbar"></button>
+          <button type="button" class="circle-btn" data-theme="indigo" title="Ambiente Índigo"></button>
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  <!-- ÍNDICE LATERAL FLOTANTE -->
+  <aside class="side-index-nav" id="sideIndexNav" aria-label="Índice de secciones">
+    <a href="#sec-hero" class="side-index-dot active">
+      <span class="side-dot-label">Inicio</span>
+      <span class="side-dot-bar"></span>
+    </a>
+    <a href="#sec-demo" class="side-index-dot">
+      <span class="side-dot-label">Demo en vivo</span>
+      <span class="side-dot-bar"></span>
+    </a>
+    <a href="#sec-pillars" class="side-index-dot">
+      <span class="side-dot-label">Capacidades</span>
+      <span class="side-dot-bar"></span>
+    </a>
+    <a href="#sec-architecture" class="side-index-dot">
+      <span class="side-dot-label">Cómo funciona</span>
+      <span class="side-dot-bar"></span>
+    </a>
+    <a href="#sec-install" class="side-index-dot">
+      <span class="side-dot-label">Instalación</span>
+      <span class="side-dot-bar"></span>
+    </a>
+  </aside>
+
+  <main class="container">
+    <!-- HERO -->
+    <section class="hero" id="sec-hero">
+      <div class="hero-brand-block">
+        <div class="brand-logo-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 0 0-15.36-6.36L3 8m0-5v5h5" />
+            <path d="M3 12a9 9 0 0 0 15.36 6.36L21 16m0 5v-5h-5" />
+          </svg>
+        </div>
+        <span class="brand-wordmark">AgySync</span>
+        <span class="brand-badge" id="latestVersionBadge">v0.1.0 · WINDOWS · LINUX · MACOS</span>
+      </div>
+
+      <h1>
+        Tu memoria de Antigravity.<br />
+        <span class="gradient-text">Igual en cualquier sistema operativo.</span>
+      </h1>
+
+      <p class="hero-lead">
+        App nativa en <strong>Rust + Tauri</strong> que sincroniza automáticamente tu contexto de Antigravity y traslada tus proyectos completos entre <strong>Windows, Linux y macOS</strong> usando tu propio <strong>repositorio privado de GitHub</strong>.
+        No requiere arrancar con el PC: <strong>se despierta automáticamente junto a Antigravity</strong> y se cierra al terminar.
+      </p>
+
+      <!-- CTA CON CASCADA DE DESCARGA -->
+      <div class="hero-cta-row">
+        <div class="cascade-cta">
+          <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-Windows-Setup.exe" class="main-cta-btn">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+            <span>Descargar para Windows (.exe)</span>
+          </a>
+          <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-macOS.dmg" class="cascade-sub cascade-sub-1" title="Descargar imagen universal para macOS (.dmg)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.32c.67-.81 1.12-1.94 1-3.07-.96.04-2.13.64-2.82 1.45-.62.71-1.16 1.86-1.01 2.96 1.07.08 2.16-.54 2.83-1.34"/></svg>
+            <span>macOS (.dmg)</span>
+          </a>
+          <button type="button" id="btnLinuxCascade" class="cascade-sub cascade-sub-2" title="Instalar en cualquier distribución Linux">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.5 2C10.1 2 8.7 3.8 8.7 6.5c0 1.4.2 2.4-.5 3.7-.9 1.6-2.4 3.2-2.6 5.4-.1 1.1.3 2.2 1.1 2.9-.5.5-.9 1.1-.8 1.8.2.9 1.4 1.2 2.7 1.2 1.1 0 2.1-.2 2.8-.6.4.1.8.1 1.2.1s.8 0 1.2-.1c.7.4 1.7.6 2.8.6 1.3 0 2.5-.3 2.7-1.2.1-.7-.3-1.3-.8-1.8.8-.7 1.2-1.8 1.1-2.9-.2-2.2-1.7-3.8-2.6-5.4-.7-1.3-.5-2.3-.5-3.7C16.5 3.8 14.9 2 12.5 2zm-1.4 4.2a.8.8 0 1 1 0 1.6.8.8 0 0 1 0-1.6zm2.8 0a.8.8 0 1 1 0 1.6.8.8 0 0 1 0-1.6zM12.5 8c1 0 1.8.4 1.8.9s-.8.9-1.8.9-1.8-.4-1.8-.9.8-.9 1.8-.9zm0 3.2c1.8 0 3.3 1.7 3.3 4.2 0 1.7-.7 3.1-1.8 3.7-.4-.2-.9-.3-1.5-.3s-1.1.1-1.5.3c-1.1-.6-1.8-2-1.8-3.7 0-2.5 1.5-4.2 3.3-4.2z"/></svg>
+            <span>Linux (universal)</span>
+          </button>
+        </div>
+
+        <a href="#sec-demo" class="secondary-cta-btn">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7-11-7Z"/></svg>
+          <span>Probar Interfaz</span>
+        </a>
+
+        <a href="docs.html" class="ghost-cta-btn">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <span>Documentación</span>
+        </a>
+
+        <a href="https://github.com/MVP-Savyn/AgySync/releases/latest" target="_blank" rel="noopener" class="ghost-cta-btn">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5A11.5 11.5 0 0 0 .5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2c-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.77.11 3.06.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.39-5.27 5.68.41.36.78 1.07.78 2.15v3.19c0 .31.21.68.8.56A11.5 11.5 0 0 0 23.5 12 11.5 11.5 0 0 0 12 .5Z"/></svg>
+          <span>Releases</span>
+        </a>
+      </div>
+
+      <!-- MÉTRICAS DESTACADAS -->
+      <div class="hero-stats-strip">
+        <div class="hero-stat">
+          <span class="hero-stat-num">100%</span>
+          <span class="hero-stat-lbl">Repositorio privado en GitHub</span>
+        </div>
+        <div class="hero-stat">
+          <span class="hero-stat-num">0 €</span>
+          <span class="hero-stat-lbl">Sin suscripciones ni servidores</span>
+        </div>
+        <div class="hero-stat">
+          <span class="hero-stat-num">zstdmt</span>
+          <span class="hero-stat-lbl">Compresión streaming multihilo</span>
+        </div>
+        <div class="hero-stat">
+          <span class="hero-stat-num">0 Boot</span>
+          <span class="hero-stat-lbl">Se abre solo junto a Antigravity</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- SIMULADOR INTERACTIVO -->
+    <section id="sec-demo">
+      <div class="section-header-block">
+        <div class="section-badge-tag">SIMULADOR INTERACTIVO EN VIVO</div>
+        <h2>Minimalismo real, <span class="highlight">sin configuraciones técnicas</span></h2>
+        <div class="section-title-line"></div>
+        <p class="section-intro-text">
+          Cambia de sistema operativo arriba a la izquierda o pulsa <strong>Subir / Sincronizar</strong> para ver cómo AgySync traduce rutas, actualiza tus proyectos en su carpeta original y sincroniza en segundo plano.
+        </p>
+      </div>
+
+      <div class="app-showcase-shell">
+        <div class="mock-app-window">
+          <div class="mock-app-left">
+            <div class="mock-app-brand">
+              <strong>AgySync</strong>
+              <div class="mock-os-switcher" role="group" aria-label="Simular sistema operativo">
+                <button type="button" class="mock-os-tab active" data-os="windows">Windows</button>
+                <button type="button" class="mock-os-tab" data-os="linux">Linux</button>
+                <button type="button" class="mock-os-tab" data-os="macos">macOS</button>
+              </div>
+            </div>
+
+            <div>
+              <div class="mock-orbit-wrap">
+                <svg class="mock-orbit-svg" id="mockOrbitSvg" viewBox="0 0 126 126" aria-hidden="true"></svg>
+                <div class="mock-avatar">
+                  <img src="https://github.com/MVP-Savyn.png" alt="Avatar GitHub" onerror="this.style.display='none'" />
+                </div>
+              </div>
+              <div class="mock-user">@MVP-Savyn</div>
+              <div class="mock-sub" id="mockSubText">Hace un momento</div>
+              <div class="mock-pills">
+                <span class="mock-pill synced" id="mockStatusPill">● Sincronizado</span>
+                <span class="mock-pill">Antigravity listo</span>
+              </div>
+              <button type="button" class="mock-sync-btn" id="mockSyncBtn">Sincronizar ahora</button>
+            </div>
+          </div>
+
+          <div class="mock-app-right">
+            <div class="mock-right-head">
+              <h3>Proyectos</h3>
+              <span style="font-size:.78rem;color:var(--text-muted)">Actualización in-place · SHA-256</span>
+            </div>
+
+            <div class="mock-proj-list" id="mockProjList"></div>
+
+            <div class="mock-hook-feed" id="mockHookFeed">
+              <span>✓ Conectado a Antigravity (SessionStart / Stop hooks activos)</span>
+              <span style="opacity:.65">agysync-cli</span>
+            </div>
+          </div>
+        </div>
+        <div class="demo-hint-bar">
+          <span>Cambia entre <strong>Windows</strong>, <strong>Linux</strong> y <strong>macOS</strong> o pulsa <strong>Subir</strong> en cualquier proyecto para probar el flujo en vivo.</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- PILARES / CAPACIDADES -->
+    <section id="sec-pillars">
+      <div class="section-header-block">
+        <div class="section-badge-tag">CAPACIDADES &amp; DISEÑO</div>
+        <h2>¿Qué resuelve <span class="highlight">AgySync</span>?</h2>
+        <div class="section-title-line"></div>
+      </div>
+
+      <!-- PILAR 01 -->
+      <article class="pillar-card">
+        <div class="pillar-header-row">
+          <span class="pillar-num-badge">01</span>
+          <div>
+            <h3>Se abre automáticamente junto a Antigravity (0 procesos al encender tu PC)</h3>
+            <p class="pillar-sub">AgySync no necesita ensuciar el inicio del sistema: se despierta al abrir Antigravity, sincroniza en silencio y se cierra solo al terminar.</p>
+          </div>
+        </div>
+
+        <div class="methods-grid">
+          <div class="method-tile recommended">
+            <div class="method-top">
+              <span class="method-name">Hooks nativos de Antigravity</span>
+              <span class="method-tag primary">Automático</span>
+            </div>
+            <p>Al abrir una sesión (`SessionStart`), descarga tu contexto y despierta la bandeja en modo silencioso. Al cerrar o pausar (`Stop`), sube tus cambios sin bloquear el editor.</p>
+            <div class="method-foot">Sin boot autostart · Instancia única garantizada</div>
+          </div>
+
+          <div class="method-tile">
+            <div class="method-top">
+              <span class="method-name">Worker persistente desacoplado</span>
+              <span class="method-tag">Segundo plano</span>
+            </div>
+            <p>Si cierras Antigravity con una subida grande a medias, el worker continúa hasta completarla y se cierra limpiamente al vaciar la cola.</p>
+            <div class="method-foot">Cola en disco · Reintentos seguros · SHA-256</div>
+          </div>
+        </div>
+      </article>
+
+      <!-- PILAR 02 -->
+      <article class="pillar-card">
+        <div class="pillar-header-row">
+          <span class="pillar-num-badge">02</span>
+          <div>
+            <h3>Traslado Ultrarrápido de Proyectos con Almacenamiento Privado</h3>
+            <p class="pillar-sub">Empaqueta proyectos enteros a toda velocidad, excluyendo dependencias pesadas del SO y actualizando siempre en su ruta original.</p>
+          </div>
+        </div>
+
+        <div class="feature-pills-row">
+          <span class="f-pill"><code>tar + zstdmt</code> multihilo</span>
+          <span class="f-pill">GitHub Private Releases hasta 10 GB</span>
+          <span class="f-pill">Troceado automático <code>1,900 MiB</code></span>
+          <span class="f-pill">Retención segura por SO</span>
+          <span class="f-pill">Preserva <code>node_modules/</code>, <code>target/</code> y <code>.venv/</code></span>
+        </div>
+
+        <p class="pillar-body">
+          AgySync detecta tus proyectos automáticamente (bloqueando carpetas del sistema como <code>System32</code>), los sube a tu repositorio <strong>100% privado</strong> de GitHub y nunca borra la versión previa de un SO hasta verificar el hash SHA-256 de la nueva. Al descargar en otro equipo, traduce todas las rutas en la memoria de Antigravity para que el agente siga trabajando como si no hubieras cambiado de ordenador.
+        </p>
+      </article>
+
+      <!-- PILAR 03 -->
+      <article class="pillar-card">
+        <div class="pillar-header-row">
+          <span class="pillar-num-badge">03</span>
+          <div>
+            <h3>Patrón Vault Aislado &amp; Privacidad por Defecto</h3>
+            <p class="pillar-sub">Nunca inicializa <code>.git</code> dentro de <code>~/.gemini/</code> ni sube credenciales accidentales.</p>
+          </div>
+        </div>
+
+        <div class="wt-compare-grid">
+          <div class="wt-box synced">
+            <div class="wt-box-head">Sincronizado de forma limpia</div>
+            <ul>
+              <li>Memoria de trabajo (`knowledge/` y planes en `brain/`)</li>
+              <li>Reglas globales (`GEMINI.md`, `AGENTS.md`, `skills/`, `rules/`)</li>
+              <li>Resúmenes de conversaciones con merge SQLite WAL-safe</li>
+              <li>Rutas portables automáticas (`{{AGY_HOME}}`, `{{AGY_PROJ}}`)</li>
+            </ul>
+          </div>
+          <div class="wt-box local">
+            <div class="wt-box-head">Protegido y nunca expuesto</div>
+            <ul>
+              <li>Redacción automática de API keys y bloques PEM antes de subir</li>
+              <li>Repositorio privado verificado y forzado por API</li>
+              <li>Sin cachés, logs, archivos temporales ni `browser_sandbox/`</li>
+              <li>Escritura atómica temporal + rename (cero corrupción)</li>
+            </ul>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- ARQUITECTURA -->
+    <section id="sec-architecture">
+      <div class="section-header-block">
+        <div class="section-badge-tag">ARQUITECTURA TÉCNICA</div>
+        <h2>Cómo viaja tu entorno <span class="highlight">entre ordenadores</span></h2>
+        <div class="section-title-line"></div>
+      </div>
+
+      <div class="flow-diagram">
+        <div class="flow-node">
+          <div class="flow-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg></div>
+          <h4>Antigravity + Hooks</h4>
+          <p><code>SessionStart</code> y <code>Stop</code> despiertan a <code>agysync-cli</code> y al icono de bandeja automáticamente sin tocar el inicio del SO.</p>
+        </div>
+        <div class="flow-arrow" aria-hidden="true">→</div>
+        <div class="flow-node highlight-node">
+          <div class="flow-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3 4 7v5c0 5 3.4 9.4 8 10.7 4.6-1.3 8-5.7 8-10.7V7l-8-4Z"/><path d="m9 12 2 2 4-4"/></svg></div>
+          <h4>Vault Aislado + GitHub Privado</h4>
+          <p>Normaliza rutas multi-SO, redacta secretos y guarda memoria + Releases de proyectos en tu propio repo privado.</p>
+        </div>
+        <div class="flow-arrow" aria-hidden="true">→</div>
+        <div class="flow-node">
+          <div class="flow-icon"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polyline points="20 6 9 17 4 12"/></svg></div>
+          <h4>Otro SO (Win / Linux / Mac)</h4>
+          <p>Aplica cambios atómicamente, preserva tus dependencias locales y te deja continuar la conversación al instante.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- INSTALACIÓN -->
+    <section id="sec-install">
+      <div class="section-header-block">
+        <div class="section-badge-tag">EMPIEZA EN MENOS DE 1 MINUTO</div>
+        <h2>Instalación rápida <span class="highlight">para cualquier sistema</span></h2>
+        <div class="section-title-line"></div>
+      </div>
+
+      <div class="install-steps">
+        <div class="step-card">
+          <span class="step-num">1</span>
+          <div class="step-body">
+            <h4>Windows — Instalador gráfico en 1 clic (.exe)</h4>
+            <p>
+              Descarga y ejecuta <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-Windows-Setup.exe" style="color:var(--accent);font-weight:700;">AgySync-Windows-Setup.exe</a> (Windows 10 / 11 x64). El asistente inicial conecta tu cuenta de GitHub en 1 clic y deja activada la integración automática con Antigravity.
+            </p>
+            <p style="margin-top:8px;">
+              • Actualizar encima conserva intacta tu sesión y configuración.<br />
+              • ¿Prefieres versión portátil sin instalar? Descarga <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-Windows-Portable.exe" style="color:var(--accent-warm);font-weight:700;">AgySync-Windows-Portable.exe</a>.
+            </p>
+          </div>
+        </div>
+
+        <div class="step-card" id="sec-install-linux">
+          <span class="step-num">2</span>
+          <div class="step-body">
+            <h4>Linux — Comando universal para cualquier distribución</h4>
+            <p>
+              Funciona en <strong>Arch, Debian, Ubuntu, Mint, Fedora, openSUSE, NixOS, Pop!_OS</strong> y cualquier distro x86_64. Instala la app gráfica, el CLI en <code>~/.local/bin</code>, el lanzador del escritorio y los hooks de Antigravity sin necesitar root:
+            </p>
+            <div class="cmd-inline-box">
+              <code id="linuxCurlCmd">curl -fsSL https://mvp-savyn.github.io/AgySync/install.sh | bash</code>
+              <button type="button" class="copy-code-btn" id="btnCopyLinuxCurl">Copiar</button>
+            </div>
+            <p style="margin-top:10px;">
+              ¿Prefieres paquete nativo? Descarga
+              <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-Linux-x86_64.AppImage" style="color:var(--accent);font-weight:700;">.AppImage</a>,
+              <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-Linux-amd64.deb" style="color:var(--accent);font-weight:700;">.deb</a> o
+              <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-Linux-x86_64.rpm" style="color:var(--accent);font-weight:700;">.rpm</a>.
+              Para desinstalar: <code>curl -fsSL https://mvp-savyn.github.io/AgySync/install.sh | bash -s -- --uninstall</code>.
+            </p>
+          </div>
+        </div>
+
+        <div class="step-card" id="sec-install-macos">
+          <span class="step-num">3</span>
+          <div class="step-body">
+            <h4>macOS — Imagen universal (.dmg) para Apple Silicon e Intel</h4>
+            <p>
+              Descarga <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-macOS.dmg" style="color:var(--accent);font-weight:700;">AgySync-macOS.dmg</a>, arrastra <strong>AgySync</strong> a <em>Aplicaciones</em> y ábrelo una vez para completar el asistente de 1 minuto. A partir de ahí se activará automáticamente cada vez que uses Antigravity.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <div class="footer-brand">
+          <strong>AgySync</strong> · Creado por <a href="https://github.com/MVP-Savyn" target="_blank" rel="noopener">MVP-Savyn</a>
+        </div>
+        <div class="footer-links">
+          <a href="https://github.com/MVP-Savyn/AgySync" target="_blank" rel="noopener">Repositorio GitHub</a>
+          <span>·</span>
+          <a href="https://github.com/MVP-Savyn/AgySync/releases/latest" target="_blank" rel="noopener">Última Versión</a>
+          <span>·</span>
+          <a href="docs.html">Documentación</a>
+        </div>
+      </div>
+    </footer>
+  </main>
+
+  <!-- MODAL DE INSTALACIÓN LINUX -->
+  <div class="linux-modal-backdrop" id="linuxModal" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="linuxModalTitle">
+    <div class="linux-modal-card">
+      <div class="linux-modal-head">
+        <div class="linux-modal-title-wrap">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12.5 2C10.1 2 8.7 3.8 8.7 6.5c0 1.4.2 2.4-.5 3.7-.9 1.6-2.4 3.2-2.6 5.4-.1 1.1.3 2.2 1.1 2.9-.5.5-.9 1.1-.8 1.8.2.9 1.4 1.2 2.7 1.2 1.1 0 2.1-.2 2.8-.6.4.1.8.1 1.2.1s.8 0 1.2-.1c.7.4 1.7.6 2.8.6 1.3 0 2.5-.3 2.7-1.2.1-.7-.3-1.3-.8-1.8.8-.7 1.2-1.8 1.1-2.9-.2-2.2-1.7-3.8-2.6-5.4-.7-1.3-.5-2.3-.5-3.7C16.5 3.8 14.9 2 12.5 2zm-1.4 4.2a.8.8 0 1 1 0 1.6.8.8 0 0 1 0-1.6zm2.8 0a.8.8 0 1 1 0 1.6.8.8 0 0 1 0-1.6zM12.5 8c1 0 1.8.4 1.8.9s-.8.9-1.8.9-1.8-.4-1.8-.9.8-.9 1.8-.9zm0 3.2c1.8 0 3.3 1.7 3.3 4.2 0 1.7-.7 3.1-1.8 3.7-.4-.2-.9-.3-1.5-.3s-1.1.1-1.5.3c-1.1-.6-1.8-2-1.8-3.7 0-2.5 1.5-4.2 3.3-4.2z"/></svg>
+          <h3 id="linuxModalTitle">Instalar en Linux</h3>
+        </div>
+        <button type="button" class="linux-modal-close" id="linuxModalClose" aria-label="Cerrar">×</button>
+      </div>
+      <p class="linux-modal-desc">Pega este comando en tu terminal: funciona en cualquier distribución de Linux (Arch, Ubuntu, Debian, Fedora, openSUSE, etc.) y configura Antigravity automáticamente.</p>
+      <div class="linux-cmd-box">
+        <code>curl -fsSL https://mvp-savyn.github.io/AgySync/install.sh | bash</code>
+        <button type="button" class="linux-copy-icon-btn" id="linuxModalCopyBtn" data-copy="curl -fsSL https://mvp-savyn.github.io/AgySync/install.sh | bash" title="Copiar comando" aria-label="Copiar comando">
+          <svg class="icon-copy" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <svg class="icon-check" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+        </button>
+      </div>
+      <div class="linux-pkg-btns">
+        <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-Linux-x86_64.AppImage" class="linux-pkg-btn">
+          <span>.AppImage</span>
+        </a>
+        <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-Linux-amd64.deb" class="linux-pkg-btn">
+          <span>.deb (Debian/Ubuntu)</span>
+        </a>
+        <a href="https://github.com/MVP-Savyn/AgySync/releases/latest/download/AgySync-Linux-x86_64.rpm" class="linux-pkg-btn">
+          <span>.rpm (Fedora/SUSE)</span>
+        </a>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

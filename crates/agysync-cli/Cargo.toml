@@ -1,0 +1,16 @@
+[package]
+name = "agysync-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agysync-cli"
+path = "src/main.rs"
+
+[dependencies]
+agysync-core = { path = "../agysync-core" }
+clap.workspace = true
+fs2.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

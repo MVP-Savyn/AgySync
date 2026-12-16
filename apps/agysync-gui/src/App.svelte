@@ -1,0 +1,1373 @@
+<script lang="ts">
+  import { onDestroy, onMount } from "svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
+  import { openUrl } from "@tauri-apps/plugin-opener";
+  import { disable as disableAutostart, enable as enableAutostart } from "@tauri-apps/plugin-autostart";
+  import OnboardingWizard from "./lib/OnboardingWizard.svelte";
+  import {
+    api,
+    type BundleProviderKind,
+    type BundleRecord,
+    type DashboardSnapshot,
+    type DiscoveredProject,
+    type NewerLocalFile,
+    type OsKind,
+    type ProjectsOverview,
+    type TrayHealth,
+    type UploadJob,
+    type UploadJobStatus,
+    type UploadQueueFile,
+  } from "./lib/api";
+
+  type MainView = "projects" | "settings" | "conflicts";
+
+  let snapshot = $state<DashboardSnapshot | null>(null);
+  let projectsOverview = $state<ProjectsOverview | null>(null);
+  let showOnboarding = $state(false);
+  let reopenedOnboarding = $state(false);
+  let view = $state<MainView>("projects");
+
+  let initialSyncing = $state(false);
+  let syncingNow = $state(false);
+  let busy = $state(false);
+  let avatarFailed = $state(false);
+  let toast = $state<{ kind: "info" | "error"; text: string } | null>(null);
+
+  // Project transfer interactive states
+  let selectedDownloadOs = $state<Record<string, OsKind>>({});
+  let pendingOverwrite = $state<{
+    projectId: string;
+    projectName: string;
+    sourceOs: OsKind;
+    destDir: string;
+    newerFiles: NewerLocalFile[];
+    localArchivePath: string | null;
+  } | null>(null);
+  let browserFallback = $state<{
+    projectId: string;
+    projectName: string;
+    sourceOs: OsKind;
+    destDir: string;
+    downloadPage: string;
+    expectedFilename: string;
+    reason: string;
+  } | null>(null);
+
+  let unlistenRefresh: UnlistenFn | null = null;
+  let unlistenNav: UnlistenFn | null = null;
+  let unlistenQueue: UnlistenFn | null = null;
+  let toastTimer: number | null = null;
+
+  // 12 evenly spaced dots around the circular avatar (clockwise from 12 o'clock)
+  const orbitDots = Array.from({ length: 12 }, (_, i) => {
+    const angle = (i * 30 - 90) * (Math.PI / 180);
+    const radius = 61;
+    return {
+      cx: 69 + radius * Math.cos(angle),
+      cy: 69 + radius * Math.sin(angle),
+      delaySec: ((i - 12) * 0.1).toFixed(2),
+    };
+  });
+
+  const healthLabels: Record<TrayHealth, string> = {
+    synced: "Sincronizado",
+    syncing: "Sincronizando...",
+    offline_queued: "Sin conexión",
+    conflict_or_error: "Requiere atención",
+    paused: "En pausa",
+  };
+
+  function isJobActive(status: UploadJobStatus): boolean {
+    return (
+      status === "pending" ||
+      status === "compressing" ||
+      status === "uploading" ||
+      status === "verifying" ||
+      status === "cleaning_old"
+    );
+  }
+
+  function showToast(kind: "info" | "error", text: string) {
+    toast = { kind, text };
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => {
+      toast = null;
+    }, 5500);
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function formatSpeed(bytesPerSec: number): string {
+    if (bytesPerSec <= 0) return "";
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+
+  function formatRelativeTime(iso: string | null): string {
+    if (!iso) return "Aún sin sincronizar";
+    const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+    if (diffSec < 45) return "Hace un momento";
+    if (diffSec < 3600) return `Hace ${Math.floor(diffSec / 60)} min`;
+    if (diffSec < 86400) return `Hace ${Math.floor(diffSec / 3600)} h`;
+    return new Date(iso).toLocaleDateString();
+  }
+
+  function osLabel(os: OsKind | string): string {
+    if (os === "windows") return "Windows";
+    if (os === "linux") return "Linux";
+    if (os === "macos") return "macOS";
+    return os;
+  }
+
+  function githubRepoUrl(): string | null {
+    const remote = snapshot?.config.git.remote_url?.trim();
+    if (remote && remote.startsWith("https://github.com/")) {
+      return remote.replace(/\.git$/i, "");
+    }
+    const user = snapshot?.config.auth.github_username?.trim();
+    const repo = snapshot?.config.git.repo_name?.trim();
+    if (user && repo) {
+      return `https://github.com/${user}/${repo}`;
+    }
+    return null;
+  }
+
+  function githubRepoSlug(): string | null {
+    const url = githubRepoUrl();
+    if (!url) return null;
+    return url.replace(/^https:\/\/github\.com\//i, "");
+  }
+
+  async function openPrivateRepoInBrowser() {
+    const url = githubRepoUrl();
+    if (!url) {
+      showToast("error", "Aún no hay un repositorio privado conectado.");
+      return;
+    }
+    try {
+      await openUrl(url);
+    } catch (e) {
+      showToast("error", `No se pudo abrir el navegador: ${String(e)}`);
+    }
+  }
+
+  function friendlyJobError(raw: string | null): string {
+    if (!raw) return "No se pudo completar la subida.";
+    if (raw.includes("Repository is empty")) {
+      return "El almacén remoto se estaba inicializando. Pulsa Reintentar para subirlo ahora.";
+    }
+    if (raw.includes("401") || raw.includes("403") || raw.toLowerCase().includes("token")) {
+      return "Tu sesión de GitHub caducó. Vuelve a conectar en Ajustes.";
+    }
+    if (raw.toLowerCase().includes("timeout") || raw.toLowerCase().includes("dns")) {
+      return "Sin conexión con GitHub. Puedes reintentar cuando vuelva internet.";
+    }
+    return raw.length > 120 ? `${raw.slice(0, 120)}…` : raw;
+  }
+
+  function joinPath(base: string, child: string): string {
+    const cleanChild = child.replace(/[<>:"/\\|?*]/g, "-").trim() || "proyecto";
+    const sep = base.includes("\\") ? "\\" : "/";
+    return `${base.replace(/[\\/]+$/, "")}${sep}${cleanChild}`;
+  }
+
+  function activeQueueJobs(): UploadJob[] {
+    const jobs = projectsOverview?.upload_queue.jobs ?? snapshot?.upload_queue.jobs ?? [];
+    return jobs.filter((j) => isJobActive(j.status));
+  }
+
+  function awaitingConsentJobs(): UploadJob[] {
+    const jobs = projectsOverview?.upload_queue.jobs ?? snapshot?.upload_queue.jobs ?? [];
+    return jobs.filter((j) => j.status === "awaiting_gofile_consent");
+  }
+
+  function latestJobForProject(projectId: string): UploadJob | null {
+    const jobs = projectsOverview?.upload_queue.jobs ?? snapshot?.upload_queue.jobs ?? [];
+    for (let i = jobs.length - 1; i >= 0; i--) {
+      if (jobs[i].project_id === projectId && jobs[i].status !== "canceled") {
+        return jobs[i];
+      }
+    }
+    return null;
+  }
+
+  function unresolvedConflictsCount(): number {
+    return snapshot?.state.conflicts.filter((c) => !c.resolved).length ?? 0;
+  }
+
+  function bundlesForProject(projectId: string): BundleRecord[] {
+    return projectsOverview?.remote_bundles.filter((b) => b.project_id === projectId) ?? [];
+  }
+
+  function remoteOnlyBundles(): BundleRecord[] {
+    if (!projectsOverview) return [];
+    const localIds = new Set(projectsOverview.projects.map((p) => p.project_id));
+    return projectsOverview.remote_bundles.filter((b) => !localIds.has(b.project_id));
+  }
+
+  function isOrbitSpinning(): boolean {
+    return initialSyncing || syncingNow || activeQueueJobs().length > 0;
+  }
+
+  function primaryStatusKind(): TrayHealth {
+    if (isOrbitSpinning()) return "syncing";
+    if (!snapshot) return "syncing";
+    if (snapshot.config.paused) return "paused";
+    if (unresolvedConflictsCount() > 0) return "conflict_or_error";
+    return snapshot.state.health;
+  }
+
+  function primaryStatusText(): string {
+    const active = activeQueueJobs();
+    if (active.length > 0) {
+      const total = active.reduce((acc, j) => acc + j.total_bytes, 0);
+      const done = active.reduce((acc, j) => acc + j.bytes_processed, 0);
+      const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+      return active.length === 1
+        ? `Subiendo (${pct}%)`
+        : `Subiendo ${active.length} (${pct}%)`;
+    }
+    if (initialSyncing || syncingNow) return "Sincronizando...";
+    if (!snapshot) return "Cargando...";
+    return healthLabels[primaryStatusKind()];
+  }
+
+  async function loadProjects() {
+    try {
+      const ov = await api.getProjectsOverview();
+      projectsOverview = ov;
+      const nextSel: Record<string, OsKind> = { ...selectedDownloadOs };
+      for (const proj of ov.projects) {
+        if (!nextSel[proj.project_id]) {
+          const bundles = ov.remote_bundles.filter((b) => b.project_id === proj.project_id);
+          const otherOs = bundles.find((b) => b.source_os !== ov.current_os);
+          const chosen = otherOs ?? bundles[0];
+          if (chosen) nextSel[proj.project_id] = chosen.source_os;
+        }
+      }
+      selectedDownloadOs = nextSel;
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  }
+
+  async function refresh(isInitial = false) {
+    try {
+      const snap = await api.getSnapshot();
+      snapshot = snap;
+      avatarFailed = false;
+      if (isInitial && snap.onboarding_needed) {
+        showOnboarding = true;
+        reopenedOnboarding = false;
+        return;
+      }
+      await loadProjects();
+      if (isInitial && snap.authenticated && !snap.config.paused) {
+        void runInitialBackgroundSync();
+      }
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  }
+
+  async function runInitialBackgroundSync() {
+    if (initialSyncing) return;
+    initialSyncing = true;
+    try {
+      await api.syncNow();
+      snapshot = await api.getSnapshot();
+      await loadProjects();
+    } catch {
+      // Keep UI calm on offline startup; status pill reflects offline state cleanly
+      try {
+        snapshot = await api.getSnapshot();
+      } catch {
+        // Ignore
+      }
+    } finally {
+      initialSyncing = false;
+    }
+  }
+
+  async function handleOnboardingFinished(updated: DashboardSnapshot) {
+    snapshot = updated;
+    showOnboarding = false;
+    reopenedOnboarding = false;
+    view = "projects";
+    await loadProjects();
+    if (updated.authenticated && !updated.config.paused) {
+      void runInitialBackgroundSync();
+    }
+  }
+
+  async function syncNow() {
+    if (syncingNow) return;
+    syncingNow = true;
+    try {
+      await api.syncNow();
+      snapshot = await api.getSnapshot();
+      await loadProjects();
+      showToast("info", "Memoria y lista de proyectos actualizadas.");
+    } catch (e) {
+      showToast("error", `No se pudo sincronizar: ${String(e)}`);
+    } finally {
+      syncingNow = false;
+    }
+  }
+
+  async function togglePause() {
+    busy = true;
+    try {
+      const paused = await api.togglePause();
+      showToast("info", paused ? "Sincronización en pausa." : "Sincronización reanudada.");
+      await refresh();
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function refreshRemotes() {
+    syncingNow = true;
+    try {
+      projectsOverview = await api.refreshRemoteTransfers();
+      snapshot = await api.getSnapshot();
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      syncingNow = false;
+    }
+  }
+
+  async function uploadProject(
+    proj: DiscoveredProject,
+    provider: BundleProviderKind | null = null,
+    gofileConsent = false
+  ) {
+    busy = true;
+    try {
+      await api.enqueueProjectUpload(proj.project_id, provider, gofileConsent);
+      await loadProjects();
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function uploadAllProjects() {
+    busy = true;
+    try {
+      const jobs = await api.enqueueAllProjectsUpload(true);
+      showToast("info", `Subiendo ${jobs.length} proyecto(s) en segundo plano.`);
+      await loadProjects();
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function retryJob(jobId: string, gofileConsent: boolean) {
+    busy = true;
+    try {
+      await api.retryUploadJob(jobId, gofileConsent);
+      await loadProjects();
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function dismissJob(jobId: string) {
+    try {
+      await api.dismissUploadJob(jobId);
+      await loadProjects();
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  }
+
+  async function cancelJob(jobId: string) {
+    try {
+      await api.cancelUploadJob(jobId);
+      await loadProjects();
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  }
+
+  async function startRestoreBundle(
+    bundle: BundleRecord,
+    destDir: string,
+    forceOverwrite = false,
+    createBackup = false
+  ) {
+    syncingNow = true;
+    try {
+      const resp = await api.downloadAndRestoreBundle(
+        bundle.project_id,
+        bundle.source_os,
+        destDir,
+        forceOverwrite,
+        createBackup
+      );
+      if (resp.kind === "needs_browser_fallback") {
+        browserFallback = {
+          projectId: bundle.project_id,
+          projectName: bundle.project_name,
+          sourceOs: bundle.source_os,
+          destDir,
+          downloadPage: resp.download_page,
+          expectedFilename: resp.expected_filename,
+          reason: resp.reason,
+        };
+      } else if (resp.outcome.status === "needs_confirmation") {
+        pendingOverwrite = {
+          projectId: bundle.project_id,
+          projectName: bundle.project_name,
+          sourceOs: bundle.source_os,
+          destDir: resp.outcome.dest_dir,
+          newerFiles: resp.outcome.newer_files,
+          localArchivePath: null,
+        };
+      } else {
+        pendingOverwrite = null;
+        showToast("info", `'${bundle.project_name}' actualizado en su carpeta.`);
+        await refresh();
+      }
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      syncingNow = false;
+    }
+  }
+
+  async function updateExistingProject(proj: DiscoveredProject) {
+    if (!projectsOverview) return;
+    const os = selectedDownloadOs[proj.project_id];
+    const bundle = projectsOverview.remote_bundles.find(
+      (b) => b.project_id === proj.project_id && (!os || b.source_os === os)
+    );
+    if (!bundle) return;
+    await startRestoreBundle(bundle, proj.local_path, false, false);
+  }
+
+  async function downloadRemoteProject(bundle: BundleRecord, pickCustomFolder = false) {
+    const defaultRoot =
+      snapshot?.config.default_projects_dir ?? snapshot?.suggested_projects_dir ?? "";
+    let targetDir: string;
+
+    if (!pickCustomFolder && defaultRoot) {
+      targetDir = joinPath(defaultRoot, bundle.project_name);
+    } else {
+      const selected = await openFolderDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: defaultRoot || undefined,
+        title: `Dónde guardar '${bundle.project_name}'`,
+      });
+      if (typeof selected !== "string" || !selected.trim()) return;
+      targetDir = selected.trim();
+    }
+
+    await startRestoreBundle(bundle, targetDir, false, false);
+  }
+
+  async function confirmPendingOverwrite(createBackup: boolean) {
+    if (!pendingOverwrite) return;
+    const req = pendingOverwrite;
+    syncingNow = true;
+    try {
+      if (req.localArchivePath) {
+        const outcome = await api.restoreBundleFromLocalFile(
+          req.projectId,
+          req.sourceOs,
+          req.localArchivePath,
+          req.destDir,
+          true,
+          createBackup
+        );
+        if (outcome.status === "extracted") {
+          pendingOverwrite = null;
+          browserFallback = null;
+          showToast("info", `'${req.projectName}' actualizado correctamente.`);
+          await refresh();
+        }
+      } else {
+        const resp = await api.downloadAndRestoreBundle(
+          req.projectId,
+          req.sourceOs,
+          req.destDir,
+          true,
+          createBackup
+        );
+        if (resp.kind === "outcome" && resp.outcome.status === "extracted") {
+          pendingOverwrite = null;
+          showToast("info", `'${req.projectName}' actualizado correctamente.`);
+          await refresh();
+        }
+      }
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      syncingNow = false;
+    }
+  }
+
+  async function pickDownloadedGofileArchive() {
+    if (!browserFallback) return;
+    const fb = browserFallback;
+    const selected = await openFolderDialog({
+      directory: false,
+      multiple: false,
+      title: `Seleccionar archivo descargado (${fb.expectedFilename})`,
+    });
+    if (typeof selected !== "string" || !selected.trim()) return;
+    syncingNow = true;
+    try {
+      const outcome = await api.restoreBundleFromLocalFile(
+        fb.projectId,
+        fb.sourceOs,
+        selected,
+        fb.destDir,
+        false,
+        false
+      );
+      if (outcome.status === "needs_confirmation") {
+        pendingOverwrite = {
+          projectId: fb.projectId,
+          projectName: fb.projectName,
+          sourceOs: fb.sourceOs,
+          destDir: outcome.dest_dir,
+          newerFiles: outcome.newer_files,
+          localArchivePath: selected,
+        };
+      } else {
+        browserFallback = null;
+        showToast("info", `'${fb.projectName}' restaurado correctamente.`);
+        await refresh();
+      }
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      syncingNow = false;
+    }
+  }
+
+  async function changeDefaultProjectsDir() {
+    const current =
+      snapshot?.config.default_projects_dir ?? snapshot?.suggested_projects_dir ?? undefined;
+    const selected = await openFolderDialog({
+      directory: true,
+      multiple: false,
+      defaultPath: current,
+      title: "Carpeta por defecto para proyectos",
+    });
+    if (typeof selected !== "string" || !selected.trim()) return;
+    busy = true;
+    try {
+      await api.setDefaultProjectsDir(selected.trim());
+      showToast("info", "Carpeta de proyectos actualizada.");
+      await refresh();
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function updateSimpleSetting(mutator: (cfg: DashboardSnapshot["config"]) => void) {
+    if (!snapshot) return;
+    // Clone plain config via Svelte 5 $state.snapshot so no reactive Proxy ever hits Tauri IPC
+    const nextConfig = structuredClone($state.snapshot(snapshot.config));
+    mutator(nextConfig);
+    snapshot.config = nextConfig;
+    try {
+      await api.saveConfig(nextConfig);
+      try {
+        if (nextConfig.autostart) {
+          await enableAutostart();
+        } else {
+          await disableAutostart();
+        }
+      } catch {
+        // Ignore autostart failures in dev mode outside installed binary
+      }
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  }
+
+  async function disconnectAccount() {
+    busy = true;
+    try {
+      await api.disconnectGitHub();
+      snapshot = await api.getSnapshot();
+      reopenedOnboarding = false;
+      showOnboarding = true;
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function resolveConflict(
+    relativePath: string,
+    conflictCopyPath: string,
+    strategy: "keep_main" | "use_conflict" | "keep_both"
+  ) {
+    busy = true;
+    try {
+      await api.resolveConflict(relativePath, conflictCopyPath, strategy);
+      await refresh();
+      if (unresolvedConflictsCount() === 0) {
+        view = "projects";
+      }
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      busy = false;
+    }
+  }
+
+  function reopenOnboardingWizard() {
+    reopenedOnboarding = true;
+    showOnboarding = true;
+  }
+
+  onMount(async () => {
+    await refresh(true);
+    unlistenRefresh = await listen("agysync:refresh", () => {
+      void refresh(false);
+    });
+    unlistenNav = await listen<string>("agysync:navigate", (ev) => {
+      if (ev.payload === "settings") {
+        view = "settings";
+      } else if (ev.payload === "conflicts" && unresolvedConflictsCount() > 0) {
+        view = "conflicts";
+      } else {
+        view = "projects";
+      }
+    });
+    unlistenQueue = await listen<UploadQueueFile>("agysync:queue-update", (ev) => {
+      const queue = ev.payload;
+      if (snapshot) {
+        snapshot.upload_queue = queue;
+        snapshot.active_uploads = queue.jobs.some((j) => isJobActive(j.status));
+      }
+      if (projectsOverview) {
+        projectsOverview.upload_queue = queue;
+        projectsOverview.active_uploads = queue.jobs.some((j) => isJobActive(j.status));
+      }
+    });
+  });
+
+  onDestroy(() => {
+    if (toastTimer !== null) window.clearTimeout(toastTimer);
+    unlistenRefresh?.();
+    unlistenNav?.();
+    unlistenQueue?.();
+  });
+</script>
+
+{#if snapshot && showOnboarding}
+  <OnboardingWizard
+    {snapshot}
+    onFinished={handleOnboardingFinished}
+    onCloseIfExisting={reopenedOnboarding
+      ? () => {
+          showOnboarding = false;
+          reopenedOnboarding = false;
+        }
+      : undefined}
+  />
+{:else if !snapshot}
+  <div class="onboarding-shell">
+    <main class="onboarding-stage">
+      <div class="onboarding-spinner" aria-label="Cargando agysync"></div>
+    </main>
+  </div>
+{:else}
+  <div class="app-shell">
+    <!-- LEFT COLUMN: GitHub Circular Avatar + Orbiting Loading Dots + Status Pills -->
+    <aside class="profile-pane">
+      <div class="profile-brand" data-tauri-drag-region>
+        <h2 class="profile-brand-title" data-tauri-drag-region>AgySync</h2>
+        <span class="profile-brand-os" data-tauri-drag-region>
+          {osLabel(projectsOverview?.current_os ?? "windows")}
+        </span>
+      </div>
+
+      <div class="profile-center">
+        <div class="avatar-orbit-wrap">
+          <!-- Clockwise opacity-wave dots ring around the avatar while syncing -->
+          <svg
+            class="avatar-orbit-svg"
+            class:spinning={isOrbitSpinning()}
+            viewBox="0 0 138 138"
+            aria-hidden="true"
+          >
+            {#each orbitDots as dot}
+              <circle
+                class="orbit-dot"
+                class:active={isOrbitSpinning()}
+                cx={dot.cx}
+                cy={dot.cy}
+                r="2.65"
+                fill="var(--primary)"
+                style="animation-delay: {dot.delaySec}s"
+              />
+            {/each}
+          </svg>
+
+          <!-- Subtle resting halo when settled -->
+          <div
+            class="avatar-halo {primaryStatusKind()}"
+            class:hidden={isOrbitSpinning()}
+            aria-hidden="true"
+          ></div>
+
+          <div class="avatar-circle">
+            {#if snapshot.github_avatar_url && !avatarFailed}
+              <img
+                src={snapshot.github_avatar_url}
+                alt={snapshot.config.auth.github_username ?? "GitHub"}
+                onerror={() => (avatarFailed = true)}
+              />
+            {:else}
+              <span class="avatar-fallback">
+                {(snapshot.config.auth.github_username ?? "A").slice(0, 1)}
+              </span>
+            {/if}
+          </div>
+        </div>
+
+        <h1 class="profile-name">
+          {snapshot.config.auth.github_username
+            ? `@${snapshot.config.auth.github_username}`
+            : "Sin conectar"}
+        </h1>
+        <p class="profile-sub">
+          {isOrbitSpinning()
+            ? "Actualizando en segundo plano"
+            : formatRelativeTime(snapshot.state.last_sync_at)}
+        </p>
+
+        <!-- Minimal status pills -->
+        <div class="status-pills">
+          <span class="pill {primaryStatusKind()}">
+            <span
+              class="pill-dot"
+              style="background: {primaryStatusKind() === 'synced'
+                ? 'var(--green)'
+                : primaryStatusKind() === 'syncing'
+                  ? 'var(--primary)'
+                  : primaryStatusKind() === 'offline_queued'
+                    ? 'var(--amber)'
+                    : primaryStatusKind() === 'conflict_or_error'
+                      ? 'var(--red)'
+                      : 'var(--muted)'}"
+            ></span>
+            {primaryStatusText()}
+          </span>
+
+          {#if snapshot.antigravity_detected}
+            <span class="pill">Antigravity listo</span>
+          {:else}
+            <span class="pill offline_queued">Antigravity no detectado</span>
+          {/if}
+
+          {#if !snapshot.authenticated}
+            <button
+              class="pill offline_queued pill-btn"
+              title="Volver a conectar tu cuenta de GitHub"
+              onclick={reopenOnboardingWizard}
+            >
+              Reconectar GitHub
+            </button>
+          {/if}
+
+          {#if unresolvedConflictsCount() > 0}
+            <button
+              class="pill conflict_or_error pill-btn"
+              onclick={() => (view = view === "conflicts" ? "projects" : "conflicts")}
+            >
+              {unresolvedConflictsCount()} conflicto(s)
+            </button>
+          {/if}
+        </div>
+
+        <!-- Sync controls (Sync + Pause/Resume) grouped cleanly, separate from Settings -->
+        <div class="sync-controls">
+          <button
+            class="sync-icon-btn primary"
+            title={syncingNow || initialSyncing ? "Sincronizando..." : "Sincronizar ahora"}
+            aria-label="Sincronizar ahora"
+            disabled={isOrbitSpinning() || busy}
+            onclick={syncNow}
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 00-15.36-6.36L3 8m0-5v5h5" />
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 12a9 9 0 0015.36 6.36L21 16m0 5v-5h-5" />
+            </svg>
+          </button>
+
+          <button
+            class="sync-icon-btn"
+            class:paused={snapshot.config.paused}
+            title={snapshot.config.paused ? "Reanudar sincronización" : "Pausar sincronización"}
+            aria-label={snapshot.config.paused ? "Reanudar sincronización" : "Pausar sincronización"}
+            disabled={busy}
+            onclick={togglePause}
+          >
+            {#if snapshot.config.paused}
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M8 5.14v13.72a1 1 0 001.53.85l10.86-6.86a1 1 0 000-1.7L9.53 4.29A1 1 0 008 5.14z" />
+              </svg>
+            {:else}
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6.5" y="5" width="4" height="14" rx="1.2" />
+                <rect x="13.5" y="5" width="4" height="14" rx="1.2" />
+              </svg>
+            {/if}
+          </button>
+        </div>
+      </div>
+
+      <!-- Settings gear clearly separated at the bottom corner -->
+      <div class="profile-footer">
+        <button
+          class="icon-btn"
+          class:active={view === "settings"}
+          title={view === "settings" ? "Volver a proyectos" : "Ajustes"}
+          aria-label="Ajustes"
+          onclick={() => (view = view === "settings" ? "projects" : "settings")}
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85">
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="M12 15a3 3 0 100-6 3 3 0 000 6z"
+            />
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 01-2.83 2.83l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9c0 .66.39 1.26 1 1.51.19.08.39.12.6.12H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"
+            />
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- RIGHT COLUMN: Borderless Minimalist Project List / Simple Settings -->
+    <main class="projects-pane">
+      {#if toast}
+        <div class="soft-toast {toast.kind}">
+          <span>{toast.text}</span>
+          <button class="btn btn-ghost btn-sm" onclick={() => (toast = null)}>✕</button>
+        </div>
+      {/if}
+
+      {#if view === "projects"}
+        <header class="projects-header" data-tauri-drag-region>
+          <div class="projects-header-left" data-tauri-drag-region></div>
+
+          <div class="projects-header-center" data-tauri-drag-region>
+            <h2 class="projects-title" data-tauri-drag-region>
+              Proyectos
+              {#if projectsOverview}
+                <span class="projects-count">
+                  {projectsOverview.projects.length + remoteOnlyBundles().length}
+                </span>
+              {/if}
+            </h2>
+          </div>
+
+          <div class="projects-header-right">
+            <button
+              class="action-icon-btn"
+              title="Buscar cambios en otros ordenadores"
+              aria-label="Actualizar lista"
+              disabled={syncingNow || busy}
+              onclick={refreshRemotes}
+            >
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M21 12a9 9 0 00-15.36-6.36L3 8m0-5v5h5" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 12a9 9 0 0015.36 6.36L21 16m0 5v-5h-5" />
+              </svg>
+            </button>
+            {#if projectsOverview && projectsOverview.projects.length > 0}
+              <button
+                class="action-icon-btn accent"
+                title="Subir todos los proyectos modificados"
+                aria-label="Subir todos"
+                disabled={busy}
+                onclick={uploadAllProjects}
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M7 18a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 15" />
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 19v-7m0 0l-3 3m3-3l3 3" />
+                </svg>
+              </button>
+            {/if}
+          </div>
+        </header>
+
+        <!-- Gofile >10 GB explicit consent banner -->
+        {#each awaitingConsentJobs() as consentJob}
+          <div class="soft-banner">
+            <div style="margin-bottom: 6px">
+              <strong>{consentJob.project_name} supera el límite de GitHub</strong>
+            </div>
+            <p style="margin: 0 0 10px">
+              Cualquier persona con el enlace puede descargar los archivos subidos a Gofile gratuito. ¿Quieres subirlo allí igualmente?
+            </p>
+            <div class="row">
+              <button
+                class="btn btn-warning btn-sm"
+                disabled={busy}
+                onclick={() => retryJob(consentJob.job_id, true)}
+              >
+                Aceptar y subir a Gofile
+              </button>
+              <button class="btn btn-ghost btn-sm" onclick={() => cancelJob(consentJob.job_id)}>
+                Cancelar
+              </button>
+            </div>
+          </div>
+        {/each}
+
+        <!-- Safe overwrite confirmation when local files are newer -->
+        {#if pendingOverwrite}
+          <div class="soft-banner">
+            <div style="margin-bottom: 6px">
+              <strong>Hay cambios locales más recientes en {pendingOverwrite.projectName}</strong>
+            </div>
+            <p style="margin: 0 0 10px">
+              Se detectaron {pendingOverwrite.newerFiles.length} archivo(s) más nuevos en este equipo. Tus dependencias locales se mantendrán intactas.
+            </p>
+            <div class="row">
+              <button
+                class="btn btn-primary btn-sm"
+                disabled={syncingNow}
+                onclick={() => confirmPendingOverwrite(true)}
+              >
+                Actualizar con copia de seguridad
+              </button>
+              <button
+                class="btn btn-sm"
+                disabled={syncingNow}
+                onclick={() => confirmPendingOverwrite(false)}
+              >
+                Sobrescribir
+              </button>
+              <button class="btn btn-ghost btn-sm" onclick={() => (pendingOverwrite = null)}>
+                Cancelar
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        <!-- Gofile assisted browser download -->
+        {#if browserFallback}
+          <div class="soft-banner">
+            <div style="margin-bottom: 6px">
+              <strong>Descarga desde navegador — {browserFallback.projectName}</strong>
+            </div>
+            <p style="margin: 0 0 10px">{browserFallback.reason}</p>
+            <div class="row">
+              <button class="btn btn-primary btn-sm" onclick={() => openUrl(browserFallback!.downloadPage)}>
+                Abrir enlace
+              </button>
+              <button class="btn btn-sm" disabled={syncingNow} onclick={pickDownloadedGofileArchive}>
+                Elegir archivo descargado
+              </button>
+              <button class="btn btn-ghost btn-sm" onclick={() => (browserFallback = null)}>
+                Cerrar
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        {#if !projectsOverview}
+          <div class="empty-state">
+            <div class="onboarding-spinner" style="margin: 0 auto 12px"></div>
+            <p class="muted">Buscando tus proyectos...</p>
+          </div>
+        {:else if projectsOverview.projects.length === 0 && remoteOnlyBundles().length === 0}
+          <div class="empty-state">
+            <h3>Todavía no hay proyectos detectados</h3>
+            <p class="muted" style="max-width: 340px; margin: 0 auto 14px">
+              Coloca tus proyectos en tu carpeta configurada o ábrelos con Antigravity y aparecerán aquí automáticamente.
+            </p>
+            <button class="btn btn-sm" onclick={changeDefaultProjectsDir}>
+              Cambiar carpeta de proyectos
+            </button>
+          </div>
+        {:else}
+          <!-- Local projects (updated in-place, never duplicated) -->
+          {#if projectsOverview.projects.length > 0}
+            <div class="project-list">
+              {#each projectsOverview.projects as proj}
+                {@const remoteList = bundlesForProject(proj.project_id)}
+                {@const job = latestJobForProject(proj.project_id)}
+                {@const jobActive = job ? isJobActive(job.status) : false}
+                {@const jobPct =
+                  job && job.total_bytes > 0
+                    ? Math.min(100, Math.round((job.bytes_processed / job.total_bytes) * 100))
+                    : 0}
+
+                <div class="project-row">
+                  <div class="project-main">
+                    <div class="project-name-line">
+                      <span
+                        class="state-dot {proj.has_local_changes ? 'modified' : 'synced'}"
+                        title={proj.has_local_changes ? "Cambios pendientes de subir" : "Al día en la nube"}
+                      ></span>
+                      <span class="project-name">{proj.name}</span>
+                      {#if jobActive && job}
+                        <span class="pill syncing" style="padding: 2px 8px; font-size: 11px">
+                          {job.status === "compressing"
+                            ? "Preparando..."
+                            : job.status === "verifying"
+                              ? "Verificando..."
+                              : `${jobPct}%`}
+                          {#if job.speed_bytes_per_sec > 0}
+                            · {formatSpeed(job.speed_bytes_per_sec)}
+                          {/if}
+                        </span>
+                      {/if}
+                    </div>
+
+                    <div class="project-path-row">
+                      <span class="project-path" title={proj.local_path}>
+                        {proj.local_path}
+                        {#if remoteList.length > 0}
+                          · {remoteList.map((b) => osLabel(b.source_os)).join(", ")}
+                        {/if}
+                      </span>
+                      <span class="project-size">{formatBytes(proj.estimated_source_bytes)}</span>
+                    </div>
+
+                    {#if jobActive}
+                      <div class="project-inline-progress">
+                        <div class="project-inline-fill" style="width: {jobPct}%"></div>
+                      </div>
+                    {:else if job && job.status === "failed"}
+                      <div class="project-inline-error">
+                        <span>{friendlyJobError(job.last_error)}</span>
+                        <button
+                          class="onboarding-link-btn"
+                          style="padding: 0; color: var(--text-strong)"
+                          onclick={() => retryJob(job.job_id, false)}
+                        >
+                          Reintentar
+                        </button>
+                        <button
+                          class="onboarding-link-btn"
+                          style="padding: 0"
+                          onclick={() => dismissJob(job.job_id)}
+                        >
+                          Descartar
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+
+                  <div class="project-actions">
+                    {#if remoteList.length > 1}
+                      <select
+                        class="select-input"
+                        value={selectedDownloadOs[proj.project_id] ?? remoteList[0].source_os}
+                        onchange={(e) => {
+                          selectedDownloadOs = {
+                            ...selectedDownloadOs,
+                            [proj.project_id]: e.currentTarget.value as OsKind,
+                          };
+                        }}
+                      >
+                        {#each remoteList as b}
+                          <option value={b.source_os}>{osLabel(b.source_os)}</option>
+                        {/each}
+                      </select>
+                    {/if}
+
+                    {#if remoteList.length > 0}
+                      <button
+                        class="action-icon-btn"
+                        disabled={syncingNow || busy || jobActive}
+                        title="Descargar y actualizar en su carpeta actual"
+                        aria-label="Actualizar proyecto"
+                        onclick={() => updateExistingProject(proj)}
+                      >
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                          <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 13" />
+                          <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v8m0 0l-3-3m3 3l3-3" />
+                        </svg>
+                      </button>
+                    {/if}
+
+                    <button
+                      class="action-icon-btn"
+                      class:accent={proj.has_local_changes}
+                      title="Subir proyecto a la nube"
+                      aria-label="Subir proyecto"
+                      disabled={busy || jobActive}
+                      onclick={() => uploadProject(proj)}
+                    >
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M7 18a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 15" />
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 19v-7m0 0l-3 3m3-3l3 3" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+
+          <!-- Remote-only projects from other OSes -->
+          {#if remoteOnlyBundles().length > 0}
+            <div class="section-label">En otros ordenadores</div>
+            <div class="project-list">
+              {#each remoteOnlyBundles() as bundle}
+                <div class="project-row">
+                  <div class="project-main">
+                    <div class="project-name-line">
+                      <span class="state-dot remote" title="Disponible en otro ordenador"></span>
+                      <span class="project-name">{bundle.project_name}</span>
+                    </div>
+                    <div class="project-path-row">
+                      <span class="project-path">
+                        {osLabel(bundle.source_os)} ({bundle.machine_name}) · {formatRelativeTime(bundle.created_at)}
+                      </span>
+                      <span class="project-size">{formatBytes(bundle.total_size_bytes)}</span>
+                    </div>
+                  </div>
+
+                  <div class="project-actions">
+                    <button
+                      class="action-icon-btn accent"
+                      disabled={syncingNow || busy}
+                      title="Descargar en tu carpeta de proyectos"
+                      aria-label="Descargar proyecto"
+                      onclick={() => downloadRemoteProject(bundle, false)}
+                    >
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 13" />
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v8m0 0l-3-3m3 3l3-3" />
+                      </svg>
+                    </button>
+                    <button
+                      class="action-icon-btn"
+                      disabled={syncingNow || busy}
+                      title="Elegir otra carpeta destino"
+                      aria-label="Elegir carpeta"
+                      onclick={() => downloadRemoteProject(bundle, true)}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {/if}
+
+      {:else if view === "conflicts"}
+        <header class="projects-header" data-tauri-drag-region>
+          <div class="projects-header-left">
+            <button class="btn btn-ghost btn-sm" onclick={() => (view = "projects")}>
+              ← Volver
+            </button>
+          </div>
+          <div class="projects-header-center" data-tauri-drag-region>
+            <h2 class="projects-title" data-tauri-drag-region>Conflictos</h2>
+          </div>
+          <div class="projects-header-right" data-tauri-drag-region></div>
+        </header>
+
+        <div class="project-list">
+          {#each snapshot.state.conflicts.filter((c) => !c.resolved) as c}
+            <div class="project-row" style="align-items: flex-start; flex-direction: column">
+              <div>
+                <div class="project-name">{c.relative_path}</div>
+                <div class="project-meta">
+                  Editado en {osLabel(c.source_os)} · {formatRelativeTime(c.detected_at)}
+                </div>
+              </div>
+              <div class="row" style="margin-top: 8px">
+                <button
+                  class="btn btn-primary btn-sm"
+                  disabled={busy}
+                  onclick={() => resolveConflict(c.relative_path, c.conflict_copy_path, "keep_main")}
+                >
+                  Mantener actual
+                </button>
+                <button
+                  class="btn btn-sm"
+                  disabled={busy}
+                  onclick={() => resolveConflict(c.relative_path, c.conflict_copy_path, "use_conflict")}
+                >
+                  Usar versión del otro equipo
+                </button>
+                <button
+                  class="btn btn-ghost btn-sm"
+                  disabled={busy}
+                  onclick={() => resolveConflict(c.relative_path, c.conflict_copy_path, "keep_both")}
+                >
+                  Conservar ambas
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+
+      {:else if view === "settings"}
+        <header class="projects-header" data-tauri-drag-region>
+          <div class="projects-header-left">
+            <button class="btn btn-ghost btn-sm" onclick={() => (view = "projects")}>
+              ← Volver
+            </button>
+          </div>
+          <div class="projects-header-center" data-tauri-drag-region>
+            <h2 class="projects-title" data-tauri-drag-region>Ajustes</h2>
+          </div>
+          <div class="projects-header-right" data-tauri-drag-region></div>
+        </header>
+
+        <div class="settings-sheet">
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">
+                Repositorio de proyectos
+                <span class="privacy-badge" title="Solo tú puedes ver este repositorio en GitHub">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                    <rect x="5" y="11" width="14" height="10" rx="2" />
+                    <path stroke-linecap="round" d="M8 11V7a4 4 0 018 0v4" />
+                  </svg>
+                  Privado
+                </span>
+              </div>
+              <div class="setting-desc mono">
+                {githubRepoSlug() ?? "Aún sin conectar"}
+              </div>
+            </div>
+            <button
+              class="btn btn-sm"
+              disabled={!githubRepoUrl()}
+              onclick={openPrivateRepoInBrowser}
+            >
+              Abrir en GitHub
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15 3h6v6M10 14L21 3" />
+              </svg>
+            </button>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Carpeta para proyectos</div>
+              <div class="setting-desc mono">
+                {snapshot.config.default_projects_dir ?? snapshot.suggested_projects_dir}
+              </div>
+            </div>
+            <button class="btn btn-sm" disabled={busy} onclick={changeDefaultProjectsDir}>
+              Cambiar...
+            </button>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Iniciar con el sistema</div>
+              <div class="setting-desc">Opcional: AgySync ya arranca y se cierra automáticamente junto a Antigravity.</div>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={snapshot.config.autostart}
+                onchange={(e) => {
+                  const v = e.currentTarget.checked;
+                  void updateSimpleSetting((c) => (c.autostart = v));
+                }}
+              />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Subir cambios al cerrar Antigravity</div>
+              <div class="setting-desc">Envía automáticamente tus proyectos editados en segundo plano.</div>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={snapshot.config.transfers.auto_upload_on_close}
+                onchange={(e) => {
+                  const v = e.currentTarget.checked;
+                  void updateSimpleSetting((c) => (c.transfers.auto_upload_on_close = v));
+                }}
+              />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Cerrar al terminar las subidas</div>
+              <div class="setting-desc">Cierra el icono de la bandeja automáticamente cuando termine la cola.</div>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={snapshot.config.transfers.auto_exit_after_uploads}
+                onchange={(e) => {
+                  const v = e.currentTarget.checked;
+                  void updateSimpleSetting((c) => (c.transfers.auto_exit_after_uploads = v));
+                }}
+              />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Asistente de configuración</div>
+              <div class="setting-desc">Vuelve a recorrer los pasos iniciales cuando lo necesites.</div>
+            </div>
+            <button class="btn btn-sm" onclick={reopenOnboardingWizard}>
+              Abrir asistente
+            </button>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Cuenta de GitHub</div>
+              <div class="setting-desc">
+                {snapshot.config.auth.github_username
+                  ? `Conectado como @${snapshot.config.auth.github_username}`
+                  : "No conectado"}
+              </div>
+            </div>
+            <button class="btn btn-danger btn-sm" disabled={busy} onclick={disconnectAccount}>
+              Cerrar sesión
+            </button>
+          </div>
+        </div>
+      {/if}
+    </main>
+  </div>
+{/if}

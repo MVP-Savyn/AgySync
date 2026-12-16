@@ -1,0 +1,42 @@
+# Maintainer: agysync contributors
+pkgname=agysync
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Lightweight cross-OS memory, artifact, and config sync engine for Antigravity"
+arch=('x86_64')
+url="https://github.com/T0xicArea/agysync"
+license=('MIT')
+depends=('git' 'webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'libsecret')
+makedepends=('rust' 'cargo' 'nodejs' 'pnpm')
+install='agysync.install'
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release -p agysync-cli
+  cd apps/agysync-gui
+  pnpm install --frozen-lockfile || pnpm install
+  pnpm stage-cli
+  pnpm build
+  cargo build --release --manifest-path src-tauri/Cargo.toml
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 target/release/agysync-cli "$pkgdir/usr/bin/agysync-cli"
+  install -Dm755 target/release/agysync-gui "$pkgdir/usr/bin/agysync-gui"
+  install -Dm644 apps/agysync-gui/src-tauri/icons/128x128.png \
+    "$pkgdir/usr/share/icons/hicolor/128x128/apps/agysync.png"
+
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/agysync.desktop" <<'EOF'
+[Desktop Entry]
+Name=agysync
+Comment=Antigravity cross-OS sync engine
+Exec=/usr/bin/agysync-gui --minimized
+Icon=agysync
+Terminal=false
+Type=Application
+Categories=Utility;Development;
+EOF
+}

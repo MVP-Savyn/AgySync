@@ -1,0 +1,38 @@
+post_remove() {
+  # Cleanly remove agysync lifecycle hooks, global skill, and temporary queue/staging files
+  # for the invoking user if present.
+  # NEVER touches ~/.gemini/antigravity/ or user memories.
+  if [ -n "${SUDO_USER:-}" ]; then
+    HOME_DIR=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+    HOOKS_FILE="$HOME_DIR/.gemini/config/hooks.json"
+    if [ -f "$HOOKS_FILE" ] && command -v python3 >/dev/null 2>&1; then
+      sudo -u "$SUDO_USER" python3 - "$HOOKS_FILE" <<'PY'
+import json, sys, tempfile, os
+p = sys.argv[1]
+try:
+    with open(p, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict) and "agysync" in data:
+        del data["agysync"]
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(p))
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(data, out, indent=2)
+            out.write("\n")
+        os.replace(tmp, p)
+except Exception:
+    pass
+PY
+    fi
+
+    # Remove only agysync's global Antigravity skill folder
+    SKILL_DIR="$HOME_DIR/.gemini/config/skills/agysync"
+    if [ -d "$SKILL_DIR" ]; then
+      rm -rf "$SKILL_DIR"
+    fi
+
+    # Clean detached upload queue, dirty markers, worker lock, and temporary staging files
+    AGYSYNC_DIR="$HOME_DIR/.agysync"
+    rm -f "$AGYSYNC_DIR/upload_queue.json" "$AGYSYNC_DIR/dirty_projects.json" "$AGYSYNC_DIR/worker.lock"
+    rm -rf "$AGYSYNC_DIR/staging"
+  fi
+}
