@@ -326,6 +326,12 @@ export interface DeviceCodeResponse {
   interval: number;
 }
 
+export interface ResolvedGitHubLink {
+  url: string;
+  is_pages: boolean;
+  is_private: boolean;
+}
+
 export interface EnsureRepoResult {
   owner: string;
   name: string;
@@ -410,6 +416,8 @@ export const api = {
     invoke<string>("set_default_projects_dir", { dir }),
   openLocalFolder: (path: string) =>
     invoke<void>("open_local_folder", { path }),
+  resolveProjectGitHubUrl: (gitRemote: string) =>
+    invoke<ResolvedGitHubLink>("resolve_project_github_url", { gitRemote }),
   remapProjectLocation: (
     projectId: string,
     projectName: string,

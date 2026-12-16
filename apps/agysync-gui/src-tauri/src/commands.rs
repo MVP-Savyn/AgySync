@@ -26,9 +26,10 @@ use agysync_core::models::{
 };
 use agysync_core::projects::{discover_projects, ProjectDiscoveryOptions};
 use agysync_core::providers::{
-    archive_machine_in_manifest, download_bundle_to_dir, load_transfers_manifest,
-    record_local_machine_presence, BundleDownloadResult, GitHubReleasesClient, GofileClient,
-    GofileDownloadOutcome, GOFILE_PRIVACY_WARNING,
+    archive_machine_in_manifest, download_bundle_to_dir, is_github_remote_url,
+    load_transfers_manifest, parse_github_owner_repo, record_local_machine_presence,
+    BundleDownloadResult, GitHubReleasesClient, GofileClient, GofileDownloadOutcome,
+    ResolvedGitHubLink, GOFILE_PRIVACY_WARNING,
 };
 use agysync_core::queue::{
     cancel_all_active_uploads, cancel_upload_job, dismiss_upload_job,
@@ -1730,6 +1731,24 @@ pub async fn set_permanent_machine_name(machine_name: String) -> Result<String, 
             );
         }
         Ok(cleaned)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn resolve_project_github_url(git_remote: String) -> Result<ResolvedGitHubLink, String> {
+    run_blocking(move || {
+        let trimmed = git_remote.trim();
+        if !is_github_remote_url(trimmed) {
+            return Err("El proyecto no está vinculado a un repositorio de GitHub.".to_string());
+        }
+        let (owner, repo) = parse_github_owner_repo(trimmed).map_err(err_str)?;
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let cfg = load_config(&paths).map_err(err_str)?;
+        let store = KeyringSecretStore::default();
+        let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
+        let client = GitHubReleasesClient::new().map_err(err_str)?;
+        Ok(client.resolve_project_web_url(&owner, &repo, token.as_deref()))
     })
     .await
 }

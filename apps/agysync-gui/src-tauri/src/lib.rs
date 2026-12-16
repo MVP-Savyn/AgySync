@@ -111,6 +111,7 @@ pub fn run() {
             commands::set_default_projects_dir,
             commands::open_local_folder,
             commands::remap_project_location,
+            commands::resolve_project_github_url,
             commands::set_permanent_machine_name,
             commands::archive_machine,
             commands::start_onboarding_github_login,

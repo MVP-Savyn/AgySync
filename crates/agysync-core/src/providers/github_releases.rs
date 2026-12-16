@@ -30,6 +30,13 @@ pub struct CreatedRelease {
     pub upload_base_url: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResolvedGitHubLink {
+    pub url: String,
+    pub is_pages: bool,
+    pub is_private: bool,
+}
+
 impl GitHubReleasesClient {
     pub fn new() -> Result<Self> {
         Self::with_endpoints(GITHUB_API_BASE, GITHUB_UPLOADS_BASE)
@@ -410,6 +417,134 @@ impl GitHubReleasesClient {
 
         Ok(())
     }
+
+    /// Resolve the best web URL for a GitHub project:
+    /// 1. Its public GitHub Pages URL when the repository is public and has Pages enabled.
+    /// 2. Its GitHub repository URL otherwise (private repo, no Pages, or offline fallback).
+    pub fn resolve_project_web_url(
+        &self,
+        owner: &str,
+        repo: &str,
+        token: Option<&str>,
+    ) -> ResolvedGitHubLink {
+        let fallback_repo_url = format!("https://github.com/{owner}/{repo}");
+        let repo_api = format!("{}/repos/{owner}/{repo}", self.api_base);
+
+        let mut req = self
+            .http
+            .get(&repo_api)
+            .timeout(Duration::from_secs(6))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+
+        #[derive(Deserialize)]
+        struct RepoInfo {
+            #[serde(default)]
+            private: bool,
+            #[serde(default)]
+            has_pages: bool,
+            html_url: Option<String>,
+        }
+
+        let Ok(resp) = req.send() else {
+            return ResolvedGitHubLink {
+                url: fallback_repo_url,
+                is_pages: false,
+                is_private: false,
+            };
+        };
+        if !resp.status().is_success() {
+            return ResolvedGitHubLink {
+                url: fallback_repo_url,
+                is_pages: false,
+                is_private: false,
+            };
+        }
+
+        let Ok(info) = resp.json::<RepoInfo>() else {
+            return ResolvedGitHubLink {
+                url: fallback_repo_url,
+                is_pages: false,
+                is_private: false,
+            };
+        };
+        let repo_url = info
+            .html_url
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or(fallback_repo_url);
+
+        if info.private || !info.has_pages {
+            return ResolvedGitHubLink {
+                url: repo_url,
+                is_pages: false,
+                is_private: info.private,
+            };
+        }
+
+        let pages_api = format!("{}/repos/{owner}/{repo}/pages", self.api_base);
+        let mut pages_req = self
+            .http
+            .get(&pages_api)
+            .timeout(Duration::from_secs(6))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
+            pages_req = pages_req.bearer_auth(tok);
+        }
+
+        #[derive(Deserialize)]
+        struct PagesInfo {
+            html_url: Option<String>,
+            public: Option<bool>,
+        }
+
+        if let Ok(pages_resp) = pages_req.send() {
+            if pages_resp.status().is_success() {
+                if let Ok(pages) = pages_resp.json::<PagesInfo>() {
+                    if pages.public == Some(false) {
+                        return ResolvedGitHubLink {
+                            url: repo_url,
+                            is_pages: false,
+                            is_private: true,
+                        };
+                    }
+                    if let Some(pages_url) = pages
+                        .html_url
+                        .map(|u| u.trim().to_string())
+                        .filter(|u| !u.is_empty())
+                    {
+                        return ResolvedGitHubLink {
+                            url: pages_url,
+                            is_pages: true,
+                            is_private: false,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Standard GitHub Pages URL fallback when `has_pages == true` on a public repo.
+        let owner_lower = owner.to_ascii_lowercase();
+        let default_pages = if repo.eq_ignore_ascii_case(&format!("{owner_lower}.github.io")) {
+            format!("https://{owner_lower}.github.io/")
+        } else {
+            format!("https://{owner_lower}.github.io/{repo}/")
+        };
+        ResolvedGitHubLink {
+            url: default_pages,
+            is_pages: true,
+            is_private: false,
+        }
+    }
+}
+
+/// Returns true if `remote_url` points to a GitHub repository.
+pub fn is_github_remote_url(remote_url: &str) -> bool {
+    let lower = remote_url.trim().to_ascii_lowercase();
+    lower.contains("github.com/") || lower.starts_with("git@github.com:")
 }
 
 /// Extract `(owner, repo)` from a GitHub HTTPS or SSH remote URL.

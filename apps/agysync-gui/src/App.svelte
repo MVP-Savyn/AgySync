@@ -50,6 +50,8 @@
   let savingMachineName = $state(false);
   let archivingConfirmId = $state<string | null>(null);
   let archivingMachineId = $state<string | null>(null);
+  let openingGitHubRemote = $state<string | null>(null);
+  let resolvedGitHubCache: Record<string, string> = {};
   let selectedDownloadOs = $state<Record<string, OsKind>>({});
 
   // Living ambient background palette (persisted in localStorage)
@@ -373,6 +375,39 @@
       await openUrl(url);
     } catch (e) {
       showToast("error", `No se pudo abrir el navegador: ${String(e)}`);
+    }
+  }
+
+  function isGitHubRemote(remote: string | null | undefined): boolean {
+    if (!remote) return false;
+    const lower = remote.trim().toLowerCase();
+    return lower.includes("github.com/") || lower.startsWith("git@github.com:");
+  }
+
+  async function openProjectGitHubLink(remote: string) {
+    const key = remote.trim();
+    if (!key) return;
+    const cached = resolvedGitHubCache[key];
+    if (cached) {
+      try {
+        await openUrl(cached);
+      } catch (e) {
+        showToast("error", `No se pudo abrir el navegador: ${String(e)}`);
+      }
+      return;
+    }
+
+    openingGitHubRemote = key;
+    try {
+      const resolved = await api.resolveProjectGitHubUrl(key);
+      resolvedGitHubCache[key] = resolved.url;
+      await openUrl(resolved.url);
+    } catch (e) {
+      showToast("error", `No se pudo abrir el enlace de GitHub: ${String(e)}`);
+    } finally {
+      if (openingGitHubRemote === key) {
+        openingGitHubRemote = null;
+      }
     }
   }
 
@@ -1520,6 +1555,8 @@
             !isUploading && Boolean(latestBundle) && !proj.has_local_changes && !hasNewerRemote}
           {@const isExpanded = expandedProjectId === proj.project_id}
           {@const presentMachines = machinesHavingProject(proj.project_id)}
+          {@const projectGitRemote = proj.git_remote ?? latestBundle?.git_remote ?? null}
+          {@const hasGitHubRepo = isGitHubRemote(projectGitRemote)}
           {@const jobPct =
             job && job.total_bytes > 0
               ? Math.min(100, Math.round((job.bytes_processed / job.total_bytes) * 100))
@@ -1614,6 +1651,26 @@
               </div>
 
               <div class="project-actions">
+                {#if hasGitHubRepo && projectGitRemote}
+                  <button
+                    class="action-icon-btn github-link-btn"
+                    title="Abrir GitHub Pages o repositorio"
+                    aria-label={`Abrir ${proj.name} en GitHub`}
+                    disabled={openingGitHubRemote === projectGitRemote.trim()}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void openProjectGitHubLink(projectGitRemote);
+                    }}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path
+                        fill-rule="evenodd"
+                        clip-rule="evenodd"
+                        d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"
+                      />
+                    </svg>
+                  </button>
+                {/if}
                 {#if isUploading}
                   <span
                     class="project-loading-dots"
@@ -1837,6 +1894,23 @@
             </div>
 
             <div class="project-actions">
+              {#if isGitHubRemote(bundle.git_remote) && bundle.git_remote}
+                <button
+                  class="action-icon-btn github-link-btn"
+                  title="Abrir GitHub Pages o repositorio"
+                  aria-label={`Abrir ${bundle.project_name} en GitHub`}
+                  disabled={openingGitHubRemote === bundle.git_remote.trim()}
+                  onclick={() => openProjectGitHubLink(bundle.git_remote!)}
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path
+                      fill-rule="evenodd"
+                      clip-rule="evenodd"
+                      d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"
+                    />
+                  </svg>
+                </button>
+              {/if}
               <button
                 class="action-icon-btn accent"
                 disabled={syncingNow || busy}

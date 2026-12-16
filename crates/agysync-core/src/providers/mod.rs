@@ -2,7 +2,10 @@ pub mod github_releases;
 pub mod gofile;
 pub mod transfers_manifest;
 
-pub use github_releases::{parse_github_owner_repo, CreatedRelease, GitHubReleasesClient};
+pub use github_releases::{
+    is_github_remote_url, parse_github_owner_repo, CreatedRelease, GitHubReleasesClient,
+    ResolvedGitHubLink,
+};
 pub use gofile::{watch_downloads_for_file, GofileClient, GofileDownloadOutcome};
 pub use transfers_manifest::{
     archive_machine_in_manifest, commit_and_push_bundle_record,
