@@ -19,14 +19,19 @@
 
   let { snapshot, onFinished, onCloseIfExisting }: Props = $props();
 
-  type Step = 1 | 2 | 3 | 4 | 5;
+  type Step = 1 | 2 | 3 | 4 | 5 | 6;
   type TaskState = "idle" | "running" | "done" | "error";
 
   let step = $state<Step>(1);
   let direction = $state<1 | -1>(1);
   let prefersReducedMotion = $state(false);
 
-  // Step 2 — GitHub Login
+  // Step 2 — Permanent computer name
+  let machineName = $state("");
+  let machineNameLocked = $state(false);
+  let machineNameError = $state<string | null>(null);
+
+  // Step 3 — GitHub Login
   let authWaiting = $state(false);
   let authUrl = $state<string | null>(null);
   let authDeviceCode = $state<string | null>(null);
@@ -58,25 +63,38 @@
   let unlistenAuth: UnlistenFn | null = null;
   let autoAdvanceTimer: number | null = null;
 
-  const progressPercent = $derived((step / 5) * 100);
+  const progressPercent = $derived((step / 6) * 100);
   const transitionDuration = $derived(prefersReducedMotion ? 0 : 240);
 
   function goToStep(next: Step) {
     direction = next >= step ? 1 : -1;
     step = next;
-    if (next === 3) {
+    if (next === 4) {
       void runAutomaticPreparation();
     }
   }
 
+  function confirmMachineNameStep() {
+    const trimmed = machineName.trim();
+    if (!trimmed) {
+      machineNameError = "Escribe un nombre para identificar a este equipo.";
+      return;
+    }
+    machineName = trimmed.slice(0, 40);
+    machineNameError = null;
+    goToStep(3);
+  }
+
   function goBack() {
     if (step === 2) {
-      void cancelGitHubLogin();
       goToStep(1);
-    } else if (step === 3 && !prepRunning) {
+    } else if (step === 3) {
+      void cancelGitHubLogin();
       goToStep(2);
-    } else if (step === 4 && !savingFolder) {
+    } else if (step === 4 && !prepRunning) {
       goToStep(3);
+    } else if (step === 5 && !savingFolder) {
+      goToStep(4);
     }
   }
 
@@ -149,7 +167,7 @@
           authUserCode = null;
           authDeviceCode = null;
           signedInUsername = poll.username;
-          goToStep(3);
+          goToStep(4);
         } else if (poll.status === "pending") {
           scheduleDevicePoll(deviceCode, delayMs);
         } else if (poll.status === "slow_down") {
@@ -267,8 +285,8 @@
 
     prepRunning = false;
     autoAdvanceTimer = window.setTimeout(() => {
-      if (step === 3 && taskIntegrateState === "done") {
-        goToStep(4);
+      if (step === 4 && taskIntegrateState === "done") {
+        goToStep(5);
       }
     }, prefersReducedMotion ? 50 : 700);
   }
@@ -305,8 +323,11 @@
     savingFolder = true;
     folderError = null;
     try {
-      finishedSnapshot = await api.completeOnboarding(projectsDir.trim());
-      goToStep(5);
+      finishedSnapshot = await api.completeOnboarding(
+        projectsDir.trim(),
+        machineName.trim() || null
+      );
+      goToStep(6);
     } catch (e) {
       folderError = `No pudimos guardar la carpeta seleccionada: ${String(e)}`;
     } finally {
@@ -325,6 +346,9 @@
   onMount(async () => {
     prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     projectsDir = snapshot.config.default_projects_dir ?? snapshot.suggested_projects_dir;
+    const persistedName = snapshot.config.machine_name?.trim() ?? "";
+    machineName = persistedName || snapshot.suggested_machine_name;
+    machineNameLocked = persistedName.length > 0;
     signedInUsername = snapshot.authenticated ? snapshot.config.auth.github_username : null;
 
     unlistenAuth = await listen<OnboardingAuthEvent>("agysync:onboarding-auth", (ev) => {
@@ -333,7 +357,7 @@
       if (payload.ok) {
         signedInUsername = payload.username;
         authError = null;
-        goToStep(3);
+        goToStep(4);
       } else if (!payload.canceled) {
         authError =
           payload.error ?? "No se pudo completar el inicio de sesión. Inténtalo de nuevo.";
@@ -352,14 +376,14 @@
 
 <div class="onboarding-shell">
   <!-- Thin top progress indicator -->
-  <div class="onboarding-progress-bar" role="progressbar" aria-valuenow={step} aria-valuemin={1} aria-valuemax={5}>
+  <div class="onboarding-progress-bar" role="progressbar" aria-valuenow={step} aria-valuemin={1} aria-valuemax={6}>
     <div class="onboarding-progress-fill" style="width: {progressPercent}%"></div>
   </div>
 
   <!-- Minimal top bar with Back button and subtle step dots -->
   <header class="onboarding-topbar">
     <div>
-      {#if (step === 2 && !authWaiting) || (step === 3 && !prepRunning) || (step === 4 && !savingFolder)}
+      {#if step === 2 || (step === 3 && !authWaiting) || (step === 4 && !prepRunning) || (step === 5 && !savingFolder)}
         <button class="icon-btn" title="Paso anterior" aria-label="Atrás" onclick={goBack}>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
             <path stroke-linecap="round" stroke-linejoin="round" d="M15 18l-6-6 6-6" />
@@ -374,8 +398,8 @@
       {/if}
     </div>
 
-    <div class="onboarding-step-dots" aria-label={`Paso ${step} de 5`}>
-      {#each [1, 2, 3, 4, 5] as s}
+    <div class="onboarding-step-dots" aria-label={`Paso ${step} de 6`}>
+      {#each [1, 2, 3, 4, 5, 6] as s}
         <span
           class="onboarding-dot"
           class:active={step === s}
@@ -384,7 +408,7 @@
       {/each}
     </div>
 
-    <div class="muted" style="font-size: 12px">Paso {step} de 5</div>
+    <div class="muted" style="font-size: 12px">Paso {step} de 6</div>
   </header>
 
   <main class="onboarding-stage">
@@ -409,7 +433,9 @@
             </svg>
           </div>
 
-          <h1 class="onboarding-title">Bienvenido a agysync</h1>
+          <h1 class="onboarding-title">
+            Bienvenido a <span class="brand-agy">Agy</span><span class="brand-sync">Sync</span>
+          </h1>
           <p class="onboarding-subtitle">
             Mantiene tu memoria y tus proyectos de Antigravity sincronizados entre tus ordenadores automáticamente, para que puedas seguir trabajando desde donde lo dejaste.
           </p>
@@ -421,7 +447,54 @@
           </div>
 
         {:else if step === 2}
-          <!-- STEP 2: SIGN IN WITH GITHUB (ZERO TECHNICAL INPUTS) -->
+          <!-- STEP 2: PERMANENT COMPUTER NAME -->
+          <div class="onboarding-logo-wrap" aria-hidden="true">
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" style="color: var(--primary)">
+              <rect x="3" y="4" width="18" height="12" rx="2.5" />
+              <path stroke-linecap="round" d="M8 20h8M12 16v4" />
+            </svg>
+          </div>
+
+          <h1 class="onboarding-title">Nombra este ordenador</h1>
+          <p class="onboarding-subtitle" style="margin-bottom: 16px">
+            Este nombre permanente identificará a este equipo en tus otros ordenadores para filtrar y organizar tus proyectos.
+          </p>
+
+          <div class="onboarding-name-field">
+            <input
+              class="input onboarding-name-input"
+              type="text"
+              maxlength="40"
+              placeholder="Ej. SAVIN, MacBook, PC Casa..."
+              disabled={machineNameLocked}
+              bind:value={machineName}
+              onkeydown={(e) => {
+                if (e.key === "Enter") confirmMachineNameStep();
+              }}
+            />
+            {#if machineNameLocked}
+              <span class="muted" style="font-size: 11.5px">
+                Nombre permanente ya asignado a este equipo.
+              </span>
+            {:else}
+              <span class="muted" style="font-size: 11.5px">
+                Se guardará de forma permanente en este ordenador.
+              </span>
+            {/if}
+          </div>
+
+          {#if machineNameError}
+            <div class="onboarding-error-note">{machineNameError}</div>
+          {/if}
+
+          <div class="onboarding-actions">
+            <button class="btn btn-primary btn-lg" onclick={confirmMachineNameStep}>
+              Continuar
+            </button>
+          </div>
+
+        {:else if step === 3}
+          <!-- STEP 3: SIGN IN WITH GITHUB (ZERO TECHNICAL INPUTS) -->
           <div class="onboarding-logo-wrap" aria-hidden="true">
             <svg width="34" height="34" viewBox="0 0 24 24" fill="currentColor" style="color: var(--text-strong)">
               <path
@@ -476,7 +549,7 @@
               </div>
               <div class="muted">Tu acceso ya está guardado de forma segura en este ordenador.</div>
               <div class="onboarding-actions-row" style="margin-top: 6px">
-                <button class="btn btn-primary btn-lg" onclick={() => goToStep(3)}>
+                <button class="btn btn-primary btn-lg" onclick={() => goToStep(4)}>
                   Continuar con @{signedInUsername}
                 </button>
               </div>
@@ -500,8 +573,8 @@
             </div>
           {/if}
 
-        {:else if step === 3}
-          <!-- STEP 3: AUTOMATIC PREPARATION -->
+        {:else if step === 4}
+          <!-- STEP 4: AUTOMATIC PREPARATION -->
           <h1 class="onboarding-title">Preparando tu entorno</h1>
           <p class="onboarding-subtitle" style="margin-bottom: 18px">
             Estamos dejando todo listo automáticamente. Esto solo tardará unos segundos.
@@ -571,14 +644,14 @@
             </div>
           {:else if taskIntegrateState === "done"}
             <div class="onboarding-actions">
-              <button class="btn btn-primary btn-lg" onclick={() => goToStep(4)}>
+              <button class="btn btn-primary btn-lg" onclick={() => goToStep(5)}>
                 Continuar
               </button>
             </div>
           {/if}
 
-        {:else if step === 4}
-          <!-- STEP 4: DEFAULT PROJECTS FOLDER -->
+        {:else if step === 5}
+          <!-- STEP 5: DEFAULT PROJECTS FOLDER -->
           <div class="onboarding-logo-wrap" aria-hidden="true">
             <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--primary)">
               <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
@@ -614,8 +687,8 @@
             </button>
           </div>
 
-        {:else if step === 5}
-          <!-- STEP 5: ALL SET -->
+        {:else if step === 6}
+          <!-- STEP 6: ALL SET -->
           <div class="onboarding-success-ring" aria-hidden="true">
             <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
               <path

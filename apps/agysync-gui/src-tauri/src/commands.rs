@@ -13,7 +13,7 @@ use agysync_core::bundler::{
     ExtractOptions, ExtractOutcome,
 };
 use agysync_core::config::{
-    atomic_write_bytes, current_machine_name, ensure_persisted_machine_id, load_config,
+    atomic_write_bytes, effective_machine_name, ensure_persisted_machine_id, load_config,
     save_config, AppPaths,
 };
 use agysync_core::doctor::run_doctor;
@@ -21,13 +21,14 @@ use agysync_core::git_engine::{CommitSummary, GitEngine};
 use agysync_core::hooks::{are_hooks_installed, install_hooks, uninstall_hooks};
 use agysync_core::manifest::{load_state, manifest_entry_from_bytes, save_state};
 use agysync_core::models::{
-    BundleProviderKind, BundleRecord, DiscoveredProject, DoctorReport, OsKind, SyncConfig,
-    SyncReport, SyncState, TrayHealth, UploadJob, UploadQueueFile,
+    BundleProviderKind, BundleRecord, DiscoveredProject, DoctorReport, MachineRecord, OsKind,
+    SyncConfig, SyncReport, SyncState, TrayHealth, UploadJob, UploadQueueFile,
 };
 use agysync_core::projects::{discover_projects, ProjectDiscoveryOptions};
 use agysync_core::providers::{
-    download_bundle_to_dir, load_transfers_manifest, BundleDownloadResult, GitHubReleasesClient,
-    GofileClient, GofileDownloadOutcome, GOFILE_PRIVACY_WARNING,
+    download_bundle_to_dir, load_transfers_manifest, record_local_machine_presence,
+    BundleDownloadResult, GitHubReleasesClient, GofileClient, GofileDownloadOutcome,
+    GOFILE_PRIVACY_WARNING,
 };
 use agysync_core::queue::{
     cancel_all_active_uploads, cancel_upload_job, dismiss_upload_job,
@@ -72,6 +73,7 @@ pub struct DashboardSnapshot {
     pub antigravity_detected: bool,
     pub onboarding_needed: bool,
     pub suggested_projects_dir: String,
+    pub suggested_machine_name: String,
     pub gemini_dir: String,
     pub vault_dir: String,
     pub has_baked_client_id: bool,
@@ -128,6 +130,7 @@ pub struct ProjectsOverview {
     pub current_os: OsKind,
     pub current_machine_id: String,
     pub current_machine_name: String,
+    pub machines: Vec<MachineRecord>,
     pub projects: Vec<DiscoveredProject>,
     pub remote_bundles: Vec<BundleRecord>,
     pub upload_queue: UploadQueueFile,
@@ -213,6 +216,7 @@ fn build_dashboard_snapshot_sync() -> Result<DashboardSnapshot, String> {
         .unwrap_or_else(|| effective.suggested_projects_dir())
         .to_string_lossy()
         .to_string();
+    let suggested_machine_name = effective_machine_name(&config);
 
     let github_avatar_url = config
         .auth
@@ -236,6 +240,7 @@ fn build_dashboard_snapshot_sync() -> Result<DashboardSnapshot, String> {
         antigravity_detected,
         onboarding_needed,
         suggested_projects_dir,
+        suggested_machine_name,
         gemini_dir: effective.gemini_dir.to_string_lossy().to_string(),
         vault_dir: effective.vault_dir.to_string_lossy().to_string(),
         has_baked_client_id,
@@ -270,18 +275,39 @@ pub async fn trigger_sync_now(app: AppHandle) -> Result<SyncReport, String> {
     run_blocking(move || {
         let result = (|| -> agysync_core::Result<SyncReport> {
             let paths = AppPaths::detect()?;
-            let cfg = load_config(&paths)?;
+            let mut cfg = load_config(&paths)?;
+            let machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
             let store = KeyringSecretStore::default();
             let token =
                 resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
-            SyncOrchestrator::sync_now(
+            let report = SyncOrchestrator::sync_now(
                 &paths,
                 &cfg,
                 OsKind::current(),
                 token.as_deref(),
                 Duration::from_secs(10),
                 &SystemClock,
-            )
+            )?;
+            if !cfg.paused && token.is_some() {
+                let effective = paths.with_config_overrides(&cfg);
+                let manifest = load_transfers_manifest(&effective).unwrap_or_default();
+                let opts = ProjectDiscoveryOptions {
+                    current_os: Some(OsKind::current().as_str().to_string()),
+                    extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
+                };
+                if let Ok(projects) = discover_projects(&effective, &cfg, Some(&manifest), &opts) {
+                    let local_ids: std::collections::BTreeSet<String> =
+                        projects.into_iter().map(|p| p.project_id).collect();
+                    let _ = record_local_machine_presence(
+                        &effective,
+                        &cfg,
+                        token.as_deref(),
+                        &machine_id,
+                        &local_ids,
+                    );
+                }
+            }
+            Ok(report)
         })();
 
         match result {
@@ -572,7 +598,8 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
     let paths = AppPaths::detect().map_err(err_str)?;
     let mut cfg = load_config(&paths).map_err(err_str)?;
     let current_machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
-    let current_machine_name = current_machine_name();
+    let current_machine_name = effective_machine_name(&cfg);
+    let os_hostname = agysync_core::config::current_machine_name();
     let effective = paths.with_config_overrides(&cfg);
     let current_os = OsKind::current();
 
@@ -583,6 +610,73 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
     };
     let projects =
         discover_projects(&effective, &cfg, Some(&manifest), &opts).unwrap_or_default();
+
+    // Build unified machines catalog from `transfers.json.machines`, bundles, and this computer.
+    let mut machines_map = manifest.machines.clone();
+    for bundle in manifest.bundles.values() {
+        let mid = match bundle
+            .machine_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(id) => id.to_string(),
+            None => {
+                if bundle.source_os == current_os.as_str()
+                    && (bundle.machine_name.eq_ignore_ascii_case(&current_machine_name)
+                        || bundle.machine_name.eq_ignore_ascii_case(&os_hostname))
+                {
+                    current_machine_id.clone()
+                } else {
+                    format!(
+                        "legacy:{}:{}",
+                        bundle.source_os,
+                        bundle.machine_name.trim().to_ascii_lowercase()
+                    )
+                }
+            }
+        };
+        let entry = machines_map
+            .entry(mid.clone())
+            .or_insert_with(|| MachineRecord {
+                machine_id: mid,
+                machine_name: bundle.machine_name.clone(),
+                os: bundle.source_os.clone(),
+                last_seen_at: bundle.created_at,
+                project_ids: std::collections::BTreeSet::new(),
+            });
+        entry.project_ids.insert(bundle.project_id.clone());
+        if bundle.created_at > entry.last_seen_at {
+            entry.last_seen_at = bundle.created_at;
+        }
+    }
+
+    let local_ids: std::collections::BTreeSet<String> =
+        projects.iter().map(|p| p.project_id.clone()).collect();
+    let cur_entry = machines_map
+        .entry(current_machine_id.clone())
+        .or_insert_with(|| MachineRecord {
+            machine_id: current_machine_id.clone(),
+            machine_name: current_machine_name.clone(),
+            os: current_os.as_str().to_string(),
+            last_seen_at: SystemClock.now(),
+            project_ids: std::collections::BTreeSet::new(),
+        });
+    cur_entry.machine_name = current_machine_name.clone();
+    cur_entry.os = current_os.as_str().to_string();
+    cur_entry.project_ids = local_ids;
+
+    let mut machines: Vec<MachineRecord> = machines_map.into_values().collect();
+    machines.sort_by(|a, b| {
+        let a_cur = a.machine_id == current_machine_id;
+        let b_cur = b.machine_id == current_machine_id;
+        b_cur.cmp(&a_cur).then_with(|| {
+            a.machine_name
+                .to_ascii_lowercase()
+                .cmp(&b.machine_name.to_ascii_lowercase())
+        })
+    });
+
     let mut remote_bundles: Vec<BundleRecord> = manifest.bundles.into_values().collect();
     remote_bundles.sort_by(|a, b| {
         b.created_at
@@ -601,6 +695,7 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
         current_os,
         current_machine_id,
         current_machine_name,
+        machines,
         projects,
         remote_bundles,
         upload_queue,
@@ -619,13 +714,14 @@ pub async fn get_projects_overview() -> Result<ProjectsOverview, String> {
 pub async fn refresh_remote_transfers() -> Result<ProjectsOverview, String> {
     run_blocking(|| {
         let paths = AppPaths::detect().map_err(err_str)?;
-        let cfg = load_config(&paths).map_err(err_str)?;
+        let mut cfg = load_config(&paths).map_err(err_str)?;
+        let machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
         let effective = paths.with_config_overrides(&cfg);
 
+        let store = KeyringSecretStore::default();
+        let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
+
         if let Some(remote_url) = cfg.git.remote_url.as_deref() {
-            let store = KeyringSecretStore::default();
-            let token =
-                resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
             let git = GitEngine::new(&effective.vault_dir);
             if git
                 .ensure_initialized(&cfg.git.branch, Some(remote_url))
@@ -640,7 +736,20 @@ pub async fn refresh_remote_transfers() -> Result<ProjectsOverview, String> {
             }
         }
 
-        build_projects_overview_sync()
+        let overview = build_projects_overview_sync()?;
+        if !cfg.paused && token.is_some() {
+            let local_ids: std::collections::BTreeSet<String> =
+                overview.projects.iter().map(|p| p.project_id.clone()).collect();
+            let _ = record_local_machine_presence(
+                &effective,
+                &cfg,
+                token.as_deref(),
+                &machine_id,
+                &local_ids,
+            );
+        }
+
+        Ok(overview)
     })
     .await
 }
@@ -956,6 +1065,29 @@ pub async fn download_and_restore_bundle(
             update_tray_health(&app, TrayHealth::ConflictOrError);
             e.to_string()
         })?;
+
+        if matches!(outcome, ExtractOutcome::Extracted { .. }) && !cfg.paused && token.is_some() {
+            let machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
+            let effective_after = paths.with_config_overrides(&cfg);
+            let manifest_after = load_transfers_manifest(&effective_after).unwrap_or_default();
+            let opts = ProjectDiscoveryOptions {
+                current_os: Some(OsKind::current().as_str().to_string()),
+                extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
+            };
+            if let Ok(projects) =
+                discover_projects(&effective_after, &cfg, Some(&manifest_after), &opts)
+            {
+                let local_ids: std::collections::BTreeSet<String> =
+                    projects.into_iter().map(|p| p.project_id).collect();
+                let _ = record_local_machine_presence(
+                    &effective_after,
+                    &cfg,
+                    token.as_deref(),
+                    &machine_id,
+                    &local_ids,
+                );
+            }
+        }
 
         update_tray_health(&app, TrayHealth::Synced);
         let _ = app.emit("agysync:refresh", ());
@@ -1518,13 +1650,69 @@ pub async fn onboarding_activate_integration() -> Result<OnboardingIntegrationRe
 }
 
 #[tauri::command]
+pub async fn set_permanent_machine_name(machine_name: String) -> Result<String, String> {
+    run_blocking(move || {
+        let trimmed = machine_name.trim();
+        if trimmed.is_empty() {
+            return Err("El nombre del equipo no puede estar vacío.".to_string());
+        }
+        let cleaned: String = trimmed.chars().take(40).collect();
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let mut cfg = load_config(&paths).map_err(err_str)?;
+        // Permanent once explicitly chosen, unless empty/unset previously.
+        if cfg
+            .machine_name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Ok(cfg.machine_name.clone().unwrap_or(cleaned));
+        }
+        let machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
+        cfg.machine_name = Some(cleaned.clone());
+        save_config(&paths, &cfg).map_err(err_str)?;
+
+        let effective = paths.with_config_overrides(&cfg);
+        let store = KeyringSecretStore::default();
+        let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
+        if let Ok(ov) = build_projects_overview_sync() {
+            let local_ids: std::collections::BTreeSet<String> =
+                ov.projects.iter().map(|p| p.project_id.clone()).collect();
+            let _ = record_local_machine_presence(
+                &effective,
+                &cfg,
+                token.as_deref(),
+                &machine_id,
+                &local_ids,
+            );
+        }
+        Ok(cleaned)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn complete_onboarding(
     app: AppHandle,
     default_projects_dir: String,
+    machine_name: Option<String>,
 ) -> Result<DashboardSnapshot, String> {
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let mut cfg = load_config(&paths).map_err(err_str)?;
+        let machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
+        if let Some(raw_name) = machine_name {
+            let trimmed = raw_name.trim();
+            if !trimmed.is_empty()
+                && cfg
+                    .machine_name
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|s| s.is_empty())
+            {
+                cfg.machine_name = Some(trimmed.chars().take(40).collect());
+            }
+        }
         let trimmed = default_projects_dir.trim();
         if !trimmed.is_empty() {
             let dir = PathBuf::from(trimmed);
@@ -1540,6 +1728,25 @@ pub async fn complete_onboarding(
 
         cfg.onboarding_completed = true;
         save_config(&paths, &cfg).map_err(err_str)?;
+
+        // Register this computer in `transfers.json` right away so other machines see it.
+        let effective = paths.with_config_overrides(&cfg);
+        let store = KeyringSecretStore::default();
+        let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
+        if token.is_some() {
+            if let Ok(ov) = build_projects_overview_sync() {
+                let local_ids: std::collections::BTreeSet<String> =
+                    ov.projects.iter().map(|p| p.project_id.clone()).collect();
+                let _ = record_local_machine_presence(
+                    &effective,
+                    &cfg,
+                    token.as_deref(),
+                    &machine_id,
+                    &local_ids,
+                );
+            }
+        }
+
         update_tray_health(&app, TrayHealth::Synced);
         let _ = app.emit("agysync:refresh", ());
         build_dashboard_snapshot_sync()

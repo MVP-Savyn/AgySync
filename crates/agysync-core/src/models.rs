@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// Operating system target used for deterministic path translation and metadata.
@@ -183,6 +183,8 @@ pub struct SyncConfig {
     pub onboarding_completed: bool,
     #[serde(default)]
     pub machine_id: Option<String>,
+    #[serde(default)]
+    pub machine_name: Option<String>,
     pub default_projects_dir: Option<PathBuf>,
     pub paused: bool,
     pub autostart: bool,
@@ -201,6 +203,7 @@ impl Default for SyncConfig {
             schema_version: 1,
             onboarding_completed: false,
             machine_id: None,
+            machine_name: None,
             default_projects_dir: None,
             paused: false,
             autostart: false,
@@ -398,12 +401,27 @@ impl BundleRecord {
     }
 }
 
+/// Registered computer profile synced inside `vault/transfers.json` so every machine knows
+/// every other computer's permanent name, OS, and which projects live on it (even if downloaded
+/// rather than uploaded from that machine).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineRecord {
+    pub machine_id: String,
+    pub machine_name: String,
+    pub os: String,
+    pub last_seen_at: DateTime<Utc>,
+    #[serde(default)]
+    pub project_ids: BTreeSet<String>,
+}
+
 /// Shared transfer registry persisted at `~/.agysync/vault/transfers.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TransfersManifest {
     pub schema_version: u32,
     pub bundles: BTreeMap<String, BundleRecord>,
+    #[serde(default)]
+    pub machines: BTreeMap<String, MachineRecord>,
 }
 
 impl Default for TransfersManifest {
@@ -411,6 +429,7 @@ impl Default for TransfersManifest {
         Self {
             schema_version: 1,
             bundles: BTreeMap::new(),
+            machines: BTreeMap::new(),
         }
     }
 }

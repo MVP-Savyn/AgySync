@@ -77,6 +77,7 @@ export interface SyncConfig {
   schema_version: number;
   onboarding_completed: boolean;
   machine_id?: string | null;
+  machine_name?: string | null;
   default_projects_dir: string | null;
   paused: boolean;
   autostart: boolean;
@@ -189,10 +190,19 @@ export interface UploadQueueFile {
   jobs: UploadJob[];
 }
 
+export interface MachineRecord {
+  machine_id: string;
+  machine_name: string;
+  os: OsKind | string;
+  last_seen_at: string;
+  project_ids: string[];
+}
+
 export interface ProjectsOverview {
   current_os: OsKind;
   current_machine_id: string;
   current_machine_name: string;
+  machines: MachineRecord[];
   projects: DiscoveredProject[];
   remote_bundles: BundleRecord[];
   upload_queue: UploadQueueFile;
@@ -245,6 +255,7 @@ export interface DashboardSnapshot {
   antigravity_detected: boolean;
   onboarding_needed: boolean;
   suggested_projects_dir: string;
+  suggested_machine_name: string;
   gemini_dir: string;
   vault_dir: string;
   has_baked_client_id: boolean;
@@ -457,6 +468,11 @@ export const api = {
     invoke<EnsureRepoResult>("onboarding_setup_github_storage"),
   onboardingActivateIntegration: () =>
     invoke<OnboardingIntegrationResult>("onboarding_activate_integration"),
-  completeOnboarding: (defaultProjectsDir: string) =>
-    invoke<DashboardSnapshot>("complete_onboarding", { defaultProjectsDir }),
+  setPermanentMachineName: (machineName: string) =>
+    invoke<string>("set_permanent_machine_name", { machineName }),
+  completeOnboarding: (defaultProjectsDir: string, machineName: string | null) =>
+    invoke<DashboardSnapshot>("complete_onboarding", {
+      defaultProjectsDir,
+      machineName,
+    }),
 };

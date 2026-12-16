@@ -216,6 +216,18 @@ pub fn current_machine_name() -> String {
         .unwrap_or_else(|| crate::models::OsKind::current().as_str().to_string())
 }
 
+/// Return the permanent user-chosen name for this computer if set in `config.toml`,
+/// falling back to the OS hostname.
+pub fn effective_machine_name(config: &SyncConfig) -> String {
+    config
+        .machine_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(current_machine_name)
+}
+
 /// Ensure `config.machine_id` is initialized and persisted to `config.toml` if newly generated.
 pub fn ensure_persisted_machine_id(paths: &AppPaths, config: &mut SyncConfig) -> String {
     let (id, created) = config.ensure_machine_id();

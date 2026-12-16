@@ -11,6 +11,7 @@
     type BundleRecord,
     type DashboardSnapshot,
     type DiscoveredProject,
+    type MachineRecord,
     type NewerLocalFile,
     type OsKind,
     type ProjectsOverview,
@@ -40,6 +41,10 @@
   // Project transfer interactive states
   let expandedProjectId = $state<string | null>(null);
   let optimisticUploadingIds = $state<string[]>([]);
+  let selectedMachineIds = $state<string[]>([]);
+  let groupByMachine = $state(false);
+  let machineNameDraft = $state("");
+  let savingMachineName = $state(false);
   let selectedDownloadOs = $state<Record<string, OsKind>>({});
   let pendingOverwrite = $state<{
     projectId: string;
@@ -341,12 +346,168 @@
     }, 560);
   }
 
+  function knownMachines(): MachineRecord[] {
+    return projectsOverview?.machines ?? [];
+  }
+
+  function activeSelectedMachineIds(): string[] {
+    if (selectedMachineIds.length === 0) return [];
+    const valid = new Set(knownMachines().map((m) => m.machine_id));
+    return selectedMachineIds.filter((id) => valid.has(id));
+  }
+
+  function toggleMachineFilter(machineId: string) {
+    if (selectedMachineIds.includes(machineId)) {
+      selectedMachineIds = selectedMachineIds.filter((id) => id !== machineId);
+    } else {
+      selectedMachineIds = [...selectedMachineIds, machineId];
+    }
+  }
+
+  function clearMachineFilters() {
+    selectedMachineIds = [];
+  }
+
+  function machinesHavingProject(projectId: string): MachineRecord[] {
+    return knownMachines().filter((m) => m.project_ids.includes(projectId));
+  }
+
+  function projectMatchesMachineFilter(projectId: string): boolean {
+    const selected = activeSelectedMachineIds();
+    if (selected.length === 0) return true;
+    const byId = new Map(knownMachines().map((m) => [m.machine_id, m]));
+    return selected.every((mid) => byId.get(mid)?.project_ids.includes(projectId) ?? false);
+  }
+
   function remoteOnlyBundles(): BundleRecord[] {
     if (!projectsOverview) return [];
     const localIds = new Set(projectsOverview.projects.map((p) => p.project_id));
-    return projectsOverview.remote_bundles.filter(
-      (b) => !localIds.has(b.project_id) && !isFromThisMachine(b)
-    );
+    const seen = new Set<string>();
+    const result: BundleRecord[] = [];
+    for (const b of projectsOverview.remote_bundles) {
+      if (localIds.has(b.project_id) || isFromThisMachine(b) || seen.has(b.project_id)) {
+        continue;
+      }
+      seen.add(b.project_id);
+      result.push(b);
+    }
+    return result;
+  }
+
+  function filteredLocalProjects(): DiscoveredProject[] {
+    return sortedLocalProjects().filter((p) => projectMatchesMachineFilter(p.project_id));
+  }
+
+  function filteredRemoteOnlyBundles(): BundleRecord[] {
+    return remoteOnlyBundles().filter((b) => projectMatchesMachineFilter(b.project_id));
+  }
+
+  type MachineSectionItem =
+    | { kind: "local"; project: DiscoveredProject; sortRank: number }
+    | { kind: "remote"; bundle: BundleRecord; sortRank: number };
+
+  interface MachineSection {
+    machine: MachineRecord;
+    isCurrent: boolean;
+    items: MachineSectionItem[];
+  }
+
+  function groupedMachineSections(): MachineSection[] {
+    if (!projectsOverview) return [];
+    const machines = knownMachines();
+    const selected = activeSelectedMachineIds();
+    const targetMachines =
+      selected.length > 0 ? machines.filter((m) => selected.includes(m.machine_id)) : machines;
+
+    const localById = new Map(projectsOverview.projects.map((p) => [p.project_id, p]));
+    const latestBundleById = new Map<string, BundleRecord>();
+    for (const b of projectsOverview.remote_bundles) {
+      if (!latestBundleById.has(b.project_id)) {
+        latestBundleById.set(b.project_id, b);
+      }
+    }
+
+    return targetMachines.map((machine) => {
+      const items: MachineSectionItem[] = [];
+      for (const pid of machine.project_ids) {
+        const local = localById.get(pid);
+        if (local) {
+          items.push({
+            kind: "local",
+            project: local,
+            sortRank: isProjectFullySynced(local) ? 2 : 0,
+          });
+        } else {
+          const bundle = latestBundleById.get(pid);
+          if (bundle) {
+            items.push({
+              kind: "remote",
+              bundle,
+              sortRank: 1,
+            });
+          }
+        }
+      }
+      items.sort((a, b) => {
+        if (a.sortRank !== b.sortRank) return a.sortRank - b.sortRank;
+        const nameA = a.kind === "local" ? a.project.name : a.bundle.project_name;
+        const nameB = b.kind === "local" ? b.project.name : b.bundle.project_name;
+        return nameA.localeCompare(nameB, undefined, { sensitivity: "base" });
+      });
+
+      return {
+        machine,
+        isCurrent: machine.machine_id === projectsOverview!.current_machine_id,
+        items,
+      };
+    });
+  }
+
+  function totalUniqueProjectsCount(): number {
+    if (!projectsOverview) return 0;
+    return projectsOverview.projects.length + remoteOnlyBundles().length;
+  }
+
+  function visibleProjectsCount(): number {
+    if (!projectsOverview) return 0;
+    if (groupByMachine) {
+      const unique = new Set<string>();
+      for (const sec of groupedMachineSections()) {
+        for (const item of sec.items) {
+          unique.add(item.kind === "local" ? item.project.project_id : item.bundle.project_id);
+        }
+      }
+      return unique.size;
+    }
+    return filteredLocalProjects().length + filteredRemoteOnlyBundles().length;
+  }
+
+  function selectedMachinesLabel(): string {
+    const selected = activeSelectedMachineIds();
+    const byId = new Map(knownMachines().map((m) => [m.machine_id, m.machine_name]));
+    const names = selected.map((id) => byId.get(id)).filter((n): n is string => Boolean(n));
+    if (names.length === 2) return `En ${names[0]} y ${names[1]}`;
+    if (names.length > 2) return `En los ${names.length} equipos seleccionados`;
+    return "";
+  }
+
+  async function savePermanentMachineName() {
+    const trimmed = machineNameDraft.trim();
+    if (!trimmed) {
+      showToast("error", "Escribe un nombre válido para este equipo.");
+      return;
+    }
+    savingMachineName = true;
+    try {
+      await api.setPermanentMachineName(trimmed);
+      snapshot = await api.getSnapshot();
+      await loadProjects();
+      showToast("info", `Equipo registrado como '${trimmed}'.`);
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      savingMachineName = false;
+    }
   }
 
   function isOrbitSpinning(): boolean {
@@ -404,6 +565,9 @@
     try {
       const snap = await api.getSnapshot();
       snapshot = snap;
+      if (!machineNameDraft.trim()) {
+        machineNameDraft = snap.config.machine_name ?? snap.suggested_machine_name;
+      }
       avatarFailed = false;
       if (isInitial && snap.onboarding_needed) {
         showOnboarding = true;
@@ -884,7 +1048,7 @@
           <span class="brand-agy">Agy</span><span class="brand-sync">Sync</span>
         </h2>
         <span class="profile-brand-os" data-tauri-drag-region>
-          {osLabel(projectsOverview?.current_os ?? "windows")}
+          {projectsOverview?.current_machine_name ?? snapshot.suggested_machine_name} · {osLabel(projectsOverview?.current_os ?? "windows")}
         </span>
       </div>
 
@@ -1067,6 +1231,356 @@
       {/if}
 
       {#if view === "projects"}
+        {#snippet localProjectCard(proj: DiscoveredProject)}
+          {@const remoteList = bundlesForProject(proj.project_id)}
+          {@const latestBundle = remoteList[0] ?? null}
+          {@const hasNewerRemote = hasNewerRemoteVersion(proj, remoteList)}
+          {@const job = latestJobForProject(proj.project_id)}
+          {@const jobActive = job ? isJobActive(job.status) : false}
+          {@const isUploading = jobActive || optimisticUploadingIds.includes(proj.project_id)}
+          {@const isFullySynced =
+            !isUploading && Boolean(latestBundle) && !proj.has_local_changes && !hasNewerRemote}
+          {@const isExpanded = expandedProjectId === proj.project_id}
+          {@const presentMachines = machinesHavingProject(proj.project_id)}
+          {@const jobPct =
+            job && job.total_bytes > 0
+              ? Math.min(100, Math.round((job.bytes_processed / job.total_bytes) * 100))
+              : 0}
+
+          <div
+            class="project-card"
+            class:expanded={isExpanded}
+            role="button"
+            tabindex="0"
+            aria-expanded={isExpanded}
+            onclick={() => toggleExpandProject(proj.project_id)}
+            onkeydown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                toggleExpandProject(proj.project_id);
+              }
+            }}
+          >
+            <div class="project-row-head">
+              <div class="project-main">
+                <div class="project-name-line">
+                  <span
+                    class="state-dot {isFullySynced ? 'synced' : 'modified'}"
+                    title={isFullySynced
+                      ? "Al día en este equipo y en la nube"
+                      : hasNewerRemote
+                        ? "Hay una versión más reciente en la nube"
+                        : "Cambios pendientes de subir"}
+                  ></span>
+                  <span class="project-name">{proj.name}</span>
+                  {#if isUploading}
+                    <span class="pill syncing" style="padding: 2px 8px; font-size: 11px">
+                      {#if !job || job.status === "pending"}
+                        En cola...
+                      {:else if job.status === "compressing"}
+                        Preparando...
+                      {:else if job.status === "verifying"}
+                        Guardando...
+                      {:else if job.status === "cleaning_old"}
+                        Finalizando...
+                      {:else}
+                        {jobPct}%
+                        {#if job.speed_bytes_per_sec > 0}
+                          · {formatSpeed(job.speed_bytes_per_sec)}
+                        {/if}
+                      {/if}
+                    </span>
+                  {/if}
+                </div>
+
+                <div class="project-path-row">
+                  <span class="project-path" title={proj.local_path}>
+                    {proj.local_path}
+                  </span>
+                  <span class="project-size">{formatBytes(proj.estimated_source_bytes)}</span>
+                </div>
+
+                {#if isUploading}
+                  <div class="project-inline-progress">
+                    <div
+                      class="project-inline-fill"
+                      class:indeterminate={!job || job.status === "pending" || job.status === "compressing"}
+                      style="width: {job && job.status !== 'pending' && job.status !== 'compressing' ? jobPct : 35}%"
+                    ></div>
+                  </div>
+                {:else if job && job.status === "failed"}
+                  <div class="project-inline-error">
+                    <span>{friendlyJobError(job.last_error)}</span>
+                    <button
+                      class="onboarding-link-btn"
+                      style="padding: 0; color: var(--text-strong)"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        void retryJob(job.job_id, false);
+                      }}
+                    >
+                      Reintentar
+                    </button>
+                    <button
+                      class="onboarding-link-btn"
+                      style="padding: 0"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        void dismissJob(job.job_id);
+                      }}
+                    >
+                      Descartar
+                    </button>
+                  </div>
+                {/if}
+              </div>
+
+              <div class="project-actions">
+                {#if isUploading}
+                  <span
+                    class="project-loading-dots"
+                    title="Subiendo proyecto..."
+                    aria-label="Subiendo proyecto"
+                  >
+                    <svg width="26" height="26" viewBox="0 0 30 30" aria-hidden="true">
+                      {#each miniOrbitDots as dot}
+                        <circle
+                          class="mini-orbit-dot"
+                          cx={dot.cx}
+                          cy={dot.cy}
+                          r="2"
+                          fill="var(--primary)"
+                          style="animation-delay: {dot.delaySec}s"
+                        />
+                      {/each}
+                    </svg>
+                  </span>
+                  <button
+                    class="action-icon-btn cancel-btn"
+                    title="Cancelar subida"
+                    aria-label="Cancelar subida"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void cancelProjectUpload(proj.project_id, job);
+                    }}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M18 6L6 18" />
+                    </svg>
+                  </button>
+                {:else if isFullySynced}
+                  <span
+                    class="synced-check"
+                    title="Actualizado en este equipo y en la nube"
+                    aria-label="Actualizado"
+                  >
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                    </svg>
+                  </span>
+                {:else}
+                  {#if hasNewerRemote}
+                    <button
+                      class="action-icon-btn"
+                      class:accent={!proj.has_local_changes}
+                      disabled={syncingNow || busy}
+                      title="Descargar versión más reciente de la nube"
+                      aria-label="Actualizar proyecto"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        void updateExistingProject(proj);
+                      }}
+                    >
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 13" />
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v8m0 0l-3-3m3 3l3-3" />
+                      </svg>
+                    </button>
+                  {/if}
+
+                  {#if proj.has_local_changes || !latestBundle}
+                    <button
+                      class="action-icon-btn"
+                      class:accent={proj.has_local_changes || !latestBundle}
+                      title="Subir proyecto a la nube"
+                      aria-label="Subir proyecto"
+                      disabled={busy}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        void uploadProject(proj);
+                      }}
+                    >
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M7 18a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 15" />
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 19v-7m0 0l-3 3m3-3l3 3" />
+                      </svg>
+                    </button>
+                  {/if}
+                {/if}
+              </div>
+            </div>
+
+            {#if isExpanded}
+              <div
+                class="project-details"
+                role="presentation"
+                onclick={(e) => e.stopPropagation()}
+              >
+                <div class="project-details-grid">
+                  <div class="detail-item">
+                    <span class="detail-label">Última versión en la nube</span>
+                    {#if latestBundle}
+                      <span class="detail-value">
+                        {formatRelativeTime(latestBundle.created_at)}
+                        <span class="detail-muted">
+                          · {formatExactDateTime(latestBundle.created_at)} · {formatBytes(latestBundle.total_size_bytes)}
+                        </span>
+                      </span>
+                    {:else}
+                      <span class="detail-value detail-muted">Aún no se ha subido a la nube</span>
+                    {/if}
+                  </div>
+
+                  <div class="detail-item">
+                    <span class="detail-label">Subido desde</span>
+                    {#if latestBundle}
+                      <span class="detail-value">
+                        {latestBundle.machine_name}
+                        <span class="detail-chip">
+                          {isFromThisMachine(latestBundle)
+                            ? "Este equipo"
+                            : osLabel(latestBundle.source_os)}
+                        </span>
+                      </span>
+                    {:else}
+                      <span class="detail-value detail-muted">—</span>
+                    {/if}
+                  </div>
+
+                  {#if presentMachines.length > 0}
+                    <div class="detail-item detail-item-wide">
+                      <span class="detail-label">Presente en</span>
+                      <div class="present-chips">
+                        {#each presentMachines as m (m.machine_id)}
+                          <span
+                            class="present-chip"
+                            class:current={m.machine_id === projectsOverview?.current_machine_id}
+                            title={`${m.machine_name} (${osLabel(m.os)})`}
+                          >
+                            {m.machine_name}
+                          </span>
+                        {/each}
+                      </div>
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="project-details-actions">
+                  <button
+                    class="btn btn-sm"
+                    onclick={() => openProjectFolder(proj.local_path)}
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
+                    </svg>
+                    Abrir ubicación
+                  </button>
+
+                  <button
+                    class="btn btn-sm"
+                    disabled={busy || jobActive}
+                    onclick={() => changeProjectLocation(proj)}
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M12 20h9M16.5 3.5a2.121 2.121 0 113 3L7 19l-4 1 1-4 12.5-12.5z" />
+                    </svg>
+                    Cambiar ubicación
+                  </button>
+
+                  {#if remoteList.length > 1}
+                    <div class="detail-version-picker">
+                      <select
+                        class="select-input"
+                        value={selectedDownloadOs[proj.project_id] ?? remoteList[0].source_os}
+                        onchange={(e) => {
+                          selectedDownloadOs = {
+                            ...selectedDownloadOs,
+                            [proj.project_id]: e.currentTarget.value as OsKind,
+                          };
+                        }}
+                      >
+                        {#each remoteList as b}
+                          <option value={b.source_os}>
+                            {osLabel(b.source_os)} ({b.machine_name})
+                          </option>
+                        {/each}
+                      </select>
+                      <button
+                        class="btn btn-ghost btn-sm"
+                        disabled={syncingNow || busy || jobActive}
+                        onclick={() => updateExistingProject(proj)}
+                      >
+                        Restaurar
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/snippet}
+
+        {#snippet remoteProjectCard(bundle: BundleRecord)}
+          {@const presentMachines = machinesHavingProject(bundle.project_id)}
+          <div class="project-row">
+            <div class="project-main">
+              <div class="project-name-line">
+                <span class="state-dot remote" title="Disponible en otro ordenador"></span>
+                <span class="project-name">{bundle.project_name}</span>
+                {#if !groupByMachine && presentMachines.length > 0}
+                  <div class="inline-machine-tags">
+                    {#each presentMachines as m (m.machine_id)}
+                      <span class="inline-machine-tag">{m.machine_name}</span>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+              <div class="project-path-row">
+                <span class="project-path">
+                  {bundle.machine_name} · {osLabel(bundle.source_os)} · {formatRelativeTime(bundle.created_at)}
+                </span>
+                <span class="project-size">{formatBytes(bundle.total_size_bytes)}</span>
+              </div>
+            </div>
+
+            <div class="project-actions">
+              <button
+                class="action-icon-btn accent"
+                disabled={syncingNow || busy}
+                title="Descargar en tu carpeta de proyectos"
+                aria-label="Descargar proyecto"
+                onclick={() => downloadRemoteProject(bundle, false)}
+              >
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 13" />
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v8m0 0l-3-3m3 3l3-3" />
+                </svg>
+              </button>
+              <button
+                class="action-icon-btn"
+                disabled={syncingNow || busy}
+                title="Elegir otra carpeta destino"
+                aria-label="Elegir carpeta"
+                onclick={() => downloadRemoteProject(bundle, true)}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        {/snippet}
+
         <header class="projects-header" data-tauri-drag-region>
           <div class="projects-header-left" data-tauri-drag-region></div>
 
@@ -1075,7 +1589,11 @@
               Proyectos
               {#if projectsOverview}
                 <span class="projects-count">
-                  {projectsOverview.projects.length + remoteOnlyBundles().length}
+                  {#if activeSelectedMachineIds().length > 0 && !groupByMachine}
+                    {visibleProjectsCount()} / {totalUniqueProjectsCount()}
+                  {:else}
+                    {totalUniqueProjectsCount()}
+                  {/if}
                 </span>
               {/if}
             </h2>
@@ -1121,6 +1639,65 @@
             {/if}
           </div>
         </header>
+
+        <!-- Multi-Machine Filter Bar & Quick Group-by-Machine View Toggle -->
+        {#if projectsOverview && knownMachines().length > 0}
+          <div class="machine-filter-bar">
+            <div class="machine-pills-scroll" role="group" aria-label="Filtrar por equipo">
+              {#each knownMachines() as machine (machine.machine_id)}
+                {@const isSelected = activeSelectedMachineIds().includes(machine.machine_id)}
+                {@const isCurrent = machine.machine_id === projectsOverview.current_machine_id}
+                <button
+                  class="machine-pill"
+                  class:active={isSelected}
+                  aria-pressed={isSelected}
+                  title={isCurrent
+                    ? `${machine.machine_name} (Este equipo · ${osLabel(machine.os)})`
+                    : `${machine.machine_name} (${osLabel(machine.os)})`}
+                  onclick={() => toggleMachineFilter(machine.machine_id)}
+                >
+                  <span class="machine-pill-dot" class:current={isCurrent}></span>
+                  <span class="machine-pill-name">{machine.machine_name}</span>
+                  <span class="machine-pill-count">{machine.project_ids.length}</span>
+                </button>
+              {/each}
+
+              {#if activeSelectedMachineIds().length > 0}
+                <button
+                  class="machine-clear-btn"
+                  title="Quitar filtros de equipo"
+                  aria-label="Quitar filtros"
+                  onclick={clearMachineFilters}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+              {/if}
+            </div>
+
+            <div class="machine-filter-actions">
+              {#if !groupByMachine && activeSelectedMachineIds().length >= 2}
+                <span class="filter-intersection-hint" title="Mostrando proyectos presentes en todos los equipos seleccionados">
+                  {selectedMachinesLabel()}
+                </span>
+              {/if}
+              <button
+                class="action-icon-btn view-toggle-btn"
+                class:active={groupByMachine}
+                aria-pressed={groupByMachine}
+                title={groupByMachine ? "Vista unificada" : "Dividir por equipos"}
+                aria-label={groupByMachine ? "Vista unificada" : "Dividir por equipos"}
+                onclick={() => (groupByMachine = !groupByMachine)}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                  <rect x="3" y="4" width="18" height="6.5" rx="2" />
+                  <rect x="3" y="13.5" width="18" height="6.5" rx="2" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        {/if}
 
         <!-- Gofile >10 GB explicit consent banner -->
         {#each awaitingConsentJobs() as consentJob}
@@ -1213,338 +1790,70 @@
               Cambiar carpeta de proyectos
             </button>
           </div>
-        {:else}
-          <!-- Local projects (updated in-place, never duplicated) -->
-          {#if projectsOverview.projects.length > 0}
-            <div class="project-list">
-              {#each sortedLocalProjects() as proj (proj.project_id)}
-                {@const remoteList = bundlesForProject(proj.project_id)}
-                {@const latestBundle = remoteList[0] ?? null}
-                {@const hasNewerRemote = hasNewerRemoteVersion(proj, remoteList)}
-                {@const job = latestJobForProject(proj.project_id)}
-                {@const jobActive = job ? isJobActive(job.status) : false}
-                {@const isUploading = jobActive || optimisticUploadingIds.includes(proj.project_id)}
-                {@const isFullySynced =
-                  !isUploading && Boolean(latestBundle) && !proj.has_local_changes && !hasNewerRemote}
-                {@const isExpanded = expandedProjectId === proj.project_id}
-                {@const jobPct =
-                  job && job.total_bytes > 0
-                    ? Math.min(100, Math.round((job.bytes_processed / job.total_bytes) * 100))
-                    : 0}
-
-                <div
-                  class="project-card"
-                  class:expanded={isExpanded}
-                  role="button"
-                  tabindex="0"
-                  aria-expanded={isExpanded}
-                  onclick={() => toggleExpandProject(proj.project_id)}
-                  onkeydown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      toggleExpandProject(proj.project_id);
-                    }
-                  }}
-                >
-                  <div class="project-row-head">
-                    <div class="project-main">
-                      <div class="project-name-line">
-                        <span
-                          class="state-dot {isFullySynced ? 'synced' : 'modified'}"
-                          title={isFullySynced
-                            ? "Al día en este equipo y en la nube"
-                            : hasNewerRemote
-                              ? "Hay una versión más reciente en la nube"
-                              : "Cambios pendientes de subir"}
-                        ></span>
-                        <span class="project-name">{proj.name}</span>
-                        {#if isUploading}
-                          <span class="pill syncing" style="padding: 2px 8px; font-size: 11px">
-                            {#if !job || job.status === "pending"}
-                              En cola...
-                            {:else if job.status === "compressing"}
-                              Preparando...
-                            {:else if job.status === "verifying"}
-                              Guardando...
-                            {:else if job.status === "cleaning_old"}
-                              Finalizando...
-                            {:else}
-                              {jobPct}%
-                              {#if job.speed_bytes_per_sec > 0}
-                                · {formatSpeed(job.speed_bytes_per_sec)}
-                              {/if}
-                            {/if}
-                          </span>
-                        {/if}
-                      </div>
-
-                      <div class="project-path-row">
-                        <span class="project-path" title={proj.local_path}>
-                          {proj.local_path}
-                        </span>
-                        <span class="project-size">{formatBytes(proj.estimated_source_bytes)}</span>
-                      </div>
-
-                      {#if isUploading}
-                        <div class="project-inline-progress">
-                          <div
-                            class="project-inline-fill"
-                            class:indeterminate={!job || job.status === "pending" || job.status === "compressing"}
-                            style="width: {job && job.status !== 'pending' && job.status !== 'compressing' ? jobPct : 35}%"
-                          ></div>
-                        </div>
-                      {:else if job && job.status === "failed"}
-                        <div class="project-inline-error">
-                          <span>{friendlyJobError(job.last_error)}</span>
-                          <button
-                            class="onboarding-link-btn"
-                            style="padding: 0; color: var(--text-strong)"
-                            onclick={(e) => {
-                              e.stopPropagation();
-                              void retryJob(job.job_id, false);
-                            }}
-                          >
-                            Reintentar
-                          </button>
-                          <button
-                            class="onboarding-link-btn"
-                            style="padding: 0"
-                            onclick={(e) => {
-                              e.stopPropagation();
-                              void dismissJob(job.job_id);
-                            }}
-                          >
-                            Descartar
-                          </button>
-                        </div>
-                      {/if}
-                    </div>
-
-                    <div class="project-actions">
-                      {#if isUploading}
-                        <span
-                          class="project-loading-dots"
-                          title="Subiendo proyecto..."
-                          aria-label="Subiendo proyecto"
-                        >
-                          <svg width="26" height="26" viewBox="0 0 30 30" aria-hidden="true">
-                            {#each miniOrbitDots as dot}
-                              <circle
-                                class="mini-orbit-dot"
-                                cx={dot.cx}
-                                cy={dot.cy}
-                                r="2"
-                                fill="var(--primary)"
-                                style="animation-delay: {dot.delaySec}s"
-                              />
-                            {/each}
-                          </svg>
-                        </span>
-                        <button
-                          class="action-icon-btn cancel-btn"
-                          title="Cancelar subida"
-                          aria-label="Cancelar subida"
-                          onclick={(e) => {
-                            e.stopPropagation();
-                            void cancelProjectUpload(proj.project_id, job);
-                          }}
-                        >
-                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M18 6L6 18" />
-                          </svg>
-                        </button>
-                      {:else if isFullySynced}
-                        <span
-                          class="synced-check"
-                          title="Actualizado en este equipo y en la nube"
-                          aria-label="Actualizado"
-                        >
-                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
-                          </svg>
-                        </span>
-                      {:else}
-                        {#if hasNewerRemote}
-                          <button
-                            class="action-icon-btn"
-                            class:accent={!proj.has_local_changes}
-                            disabled={syncingNow || busy}
-                            title="Descargar versión más reciente de la nube"
-                            aria-label="Actualizar proyecto"
-                            onclick={(e) => {
-                              e.stopPropagation();
-                              void updateExistingProject(proj);
-                            }}
-                          >
-                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                              <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 13" />
-                              <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v8m0 0l-3-3m3 3l3-3" />
-                            </svg>
-                          </button>
-                        {/if}
-
-                        {#if proj.has_local_changes || !latestBundle}
-                          <button
-                            class="action-icon-btn"
-                            class:accent={proj.has_local_changes || !latestBundle}
-                            title="Subir proyecto a la nube"
-                            aria-label="Subir proyecto"
-                            disabled={busy}
-                            onclick={(e) => {
-                              e.stopPropagation();
-                              void uploadProject(proj);
-                            }}
-                          >
-                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                              <path stroke-linecap="round" stroke-linejoin="round" d="M7 18a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 15" />
-                              <path stroke-linecap="round" stroke-linejoin="round" d="M12 19v-7m0 0l-3 3m3-3l3 3" />
-                            </svg>
-                          </button>
-                        {/if}
-                      {/if}
-                    </div>
+        {:else if groupByMachine}
+          <!-- Quick Grouped View: One clean section per computer -->
+          <div class="machine-sections">
+            {#each groupedMachineSections() as section (section.machine.machine_id)}
+              <section class="machine-section">
+                <div class="machine-section-header">
+                  <div class="machine-section-title">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                      <rect x="3" y="4" width="18" height="12" rx="2.5" />
+                      <path stroke-linecap="round" d="M8 20h8M12 16v4" />
+                    </svg>
+                    <span>{section.machine.machine_name}</span>
+                    <span class="machine-section-os">{osLabel(section.machine.os)}</span>
+                    {#if section.isCurrent}
+                      <span class="detail-chip">Este equipo</span>
+                    {/if}
                   </div>
-
-                  {#if isExpanded}
-                    <div
-                      class="project-details"
-                      role="presentation"
-                      onclick={(e) => e.stopPropagation()}
-                    >
-                      <div class="project-details-grid">
-                        <div class="detail-item">
-                          <span class="detail-label">Última versión en la nube</span>
-                          {#if latestBundle}
-                            <span class="detail-value">
-                              {formatRelativeTime(latestBundle.created_at)}
-                              <span class="detail-muted">
-                                · {formatExactDateTime(latestBundle.created_at)} · {formatBytes(latestBundle.total_size_bytes)}
-                              </span>
-                            </span>
-                          {:else}
-                            <span class="detail-value detail-muted">Aún no se ha subido a la nube</span>
-                          {/if}
-                        </div>
-
-                        <div class="detail-item">
-                          <span class="detail-label">Subido desde</span>
-                          {#if latestBundle}
-                            <span class="detail-value">
-                              {latestBundle.machine_name}
-                              <span class="detail-chip">
-                                {isFromThisMachine(latestBundle)
-                                  ? "Este equipo"
-                                  : osLabel(latestBundle.source_os)}
-                              </span>
-                            </span>
-                          {:else}
-                            <span class="detail-value detail-muted">—</span>
-                          {/if}
-                        </div>
-                      </div>
-
-                      <div class="project-details-actions">
-                        <button
-                          class="btn btn-sm"
-                          onclick={() => openProjectFolder(proj.local_path)}
-                        >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
-                          </svg>
-                          Abrir ubicación
-                        </button>
-
-                        <button
-                          class="btn btn-sm"
-                          disabled={busy || jobActive}
-                          onclick={() => changeProjectLocation(proj)}
-                        >
-                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M12 20h9M16.5 3.5a2.121 2.121 0 113 3L7 19l-4 1 1-4 12.5-12.5z" />
-                          </svg>
-                          Cambiar ubicación
-                        </button>
-
-                        {#if remoteList.length > 1}
-                          <div class="detail-version-picker">
-                            <select
-                              class="select-input"
-                              value={selectedDownloadOs[proj.project_id] ?? remoteList[0].source_os}
-                              onchange={(e) => {
-                                selectedDownloadOs = {
-                                  ...selectedDownloadOs,
-                                  [proj.project_id]: e.currentTarget.value as OsKind,
-                                };
-                              }}
-                            >
-                              {#each remoteList as b}
-                                <option value={b.source_os}>
-                                  {osLabel(b.source_os)} ({b.machine_name})
-                                </option>
-                              {/each}
-                            </select>
-                            <button
-                              class="btn btn-ghost btn-sm"
-                              disabled={syncingNow || busy || jobActive}
-                              onclick={() => updateExistingProject(proj)}
-                            >
-                              Restaurar
-                            </button>
-                          </div>
-                        {/if}
-                      </div>
-                    </div>
-                  {/if}
+                  <span class="projects-count">{section.items.length}</span>
                 </div>
+
+                {#if section.items.length === 0}
+                  <div class="machine-section-empty">
+                    Sin proyectos registrados en este equipo.
+                  </div>
+                {:else}
+                  <div class="project-list">
+                    {#each section.items as item (item.kind === "local" ? `l:${section.machine.machine_id}:${item.project.project_id}` : `r:${section.machine.machine_id}:${item.bundle.project_id}`)}
+                      {#if item.kind === "local"}
+                        {@render localProjectCard(item.project)}
+                      {:else}
+                        {@render remoteProjectCard(item.bundle)}
+                      {/if}
+                    {/each}
+                  </div>
+                {/if}
+              </section>
+            {/each}
+          </div>
+        {:else if filteredLocalProjects().length === 0 && filteredRemoteOnlyBundles().length === 0}
+          <!-- Empty intersection state when multi-machine filter yields no shared projects -->
+          <div class="empty-state">
+            <h3>Sin proyectos en común</h3>
+            <p class="muted" style="max-width: 340px; margin: 0 auto 14px">
+              Ningún proyecto está presente simultáneamente en todos los equipos seleccionados.
+            </p>
+            <button class="btn btn-sm" onclick={clearMachineFilters}>
+              Mostrar todos los proyectos
+            </button>
+          </div>
+        {:else}
+          <!-- Unified List: Local projects + Remote-only projects -->
+          {#if filteredLocalProjects().length > 0}
+            <div class="project-list">
+              {#each filteredLocalProjects() as proj (proj.project_id)}
+                {@render localProjectCard(proj)}
               {/each}
             </div>
           {/if}
 
-          <!-- Remote-only projects from other OSes -->
-          {#if remoteOnlyBundles().length > 0}
+          {#if filteredRemoteOnlyBundles().length > 0}
             <div class="section-label">En otros ordenadores</div>
             <div class="project-list">
-              {#each remoteOnlyBundles() as bundle}
-                <div class="project-row">
-                  <div class="project-main">
-                    <div class="project-name-line">
-                      <span class="state-dot remote" title="Disponible en otro ordenador"></span>
-                      <span class="project-name">{bundle.project_name}</span>
-                    </div>
-                    <div class="project-path-row">
-                      <span class="project-path">
-                        {osLabel(bundle.source_os)} ({bundle.machine_name}) · {formatRelativeTime(bundle.created_at)}
-                      </span>
-                      <span class="project-size">{formatBytes(bundle.total_size_bytes)}</span>
-                    </div>
-                  </div>
-
-                  <div class="project-actions">
-                    <button
-                      class="action-icon-btn accent"
-                      disabled={syncingNow || busy}
-                      title="Descargar en tu carpeta de proyectos"
-                      aria-label="Descargar proyecto"
-                      onclick={() => downloadRemoteProject(bundle, false)}
-                    >
-                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 13" />
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v8m0 0l-3-3m3 3l3-3" />
-                      </svg>
-                    </button>
-                    <button
-                      class="action-icon-btn"
-                      disabled={syncingNow || busy}
-                      title="Elegir otra carpeta destino"
-                      aria-label="Elegir carpeta"
-                      onclick={() => downloadRemoteProject(bundle, true)}
-                    >
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
-                      </svg>
-                    </button>
-                  </div>
-                </div>
+              {#each filteredRemoteOnlyBundles() as bundle (bundle.project_id)}
+                {@render remoteProjectCard(bundle)}
               {/each}
             </div>
           {/if}
@@ -1627,6 +1936,57 @@
         </header>
 
         <div class="settings-sheet">
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">
+                Nombre de este equipo
+                {#if snapshot.config.machine_name}
+                  <span class="lock-badge" title="Este nombre es permanente y no se puede cambiar">
+                    <svg width="10.5" height="10.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                      <rect x="5" y="11" width="14" height="10" rx="2" />
+                      <path stroke-linecap="round" d="M8 11V7a4 4 0 018 0v4" />
+                    </svg>
+                    Permanente
+                  </span>
+                {/if}
+              </div>
+              <div class="setting-desc">
+                {#if snapshot.config.machine_name}
+                  Identificado en todos tus dispositivos como <strong>{snapshot.config.machine_name}</strong>.
+                {:else}
+                  Asigna un nombre permanente para identificar este equipo al filtrar proyectos.
+                {/if}
+              </div>
+            </div>
+
+            {#if !snapshot.config.machine_name}
+              <div class="settings-inline-name">
+                <input
+                  class="input settings-name-input"
+                  type="text"
+                  maxlength="40"
+                  placeholder="Ej. SAVIN"
+                  disabled={savingMachineName}
+                  bind:value={machineNameDraft}
+                  onkeydown={(e) => {
+                    if (e.key === "Enter") void savePermanentMachineName();
+                  }}
+                />
+                <button
+                  class="setting-icon-btn accent"
+                  title="Guardar nombre permanente"
+                  aria-label="Guardar nombre permanente"
+                  disabled={savingMachineName || !machineNameDraft.trim()}
+                  onclick={savePermanentMachineName}
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                  </svg>
+                </button>
+              </div>
+            {/if}
+          </div>
+
           <div class="setting-row">
             <div>
               <div class="setting-title">

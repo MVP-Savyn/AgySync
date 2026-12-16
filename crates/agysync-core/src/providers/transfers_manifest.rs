@@ -1,9 +1,11 @@
-use crate::config::{atomic_write_str, AppPaths};
+use crate::config::{atomic_write_str, effective_machine_name, AppPaths};
 use crate::error::{AgySyncError, Result};
 use crate::git_engine::{GitEngine, PushOutcome};
 use crate::locking::SyncLock;
-use crate::models::{BundleRecord, OsKind, SyncConfig, TransfersManifest};
+use crate::models::{BundleRecord, MachineRecord, OsKind, SyncConfig, TransfersManifest};
 use crate::vault_sync::SystemClock;
+use chrono::Utc;
+use std::collections::BTreeSet;
 use std::fs;
 use std::time::Duration;
 
@@ -86,6 +88,7 @@ pub fn commit_and_push_bundle_records_batch(
         let key = BundleRecord::retention_key(&bundle.project_id, &bundle.source_os);
         let prev = manifest.bundles.insert(key, bundle.clone());
         previous_map.push((bundle.clone(), prev));
+        upsert_machine_from_bundle(&mut manifest, bundle);
     }
 
     save_transfers_manifest(&effective, &manifest)?;
@@ -135,6 +138,9 @@ pub fn commit_and_push_bundle_records_batch(
                         }
                     }
                 }
+                if upsert_machine_from_bundle(&mut merged, bundle) {
+                    needs_recommit = true;
+                }
             }
             if needs_recommit {
                 save_transfers_manifest(&effective, &merged)?;
@@ -154,4 +160,91 @@ pub fn commit_and_push_bundle_records_batch(
             }
         }
     }
+}
+
+fn upsert_machine_from_bundle(manifest: &mut TransfersManifest, bundle: &BundleRecord) -> bool {
+    let Some(mid) = bundle
+        .machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let entry = manifest
+        .machines
+        .entry(mid.to_string())
+        .or_insert_with(|| MachineRecord {
+            machine_id: mid.to_string(),
+            machine_name: bundle.machine_name.clone(),
+            os: bundle.source_os.clone(),
+            last_seen_at: bundle.created_at,
+            project_ids: BTreeSet::new(),
+        });
+    let mut changed = false;
+    if entry.machine_name != bundle.machine_name {
+        entry.machine_name = bundle.machine_name.clone();
+        changed = true;
+    }
+    if entry.os != bundle.source_os {
+        entry.os = bundle.source_os.clone();
+        changed = true;
+    }
+    if entry.project_ids.insert(bundle.project_id.clone()) {
+        changed = true;
+    }
+    if bundle.created_at > entry.last_seen_at {
+        entry.last_seen_at = bundle.created_at;
+    }
+    changed
+}
+
+/// Record the current computer's permanent name, OS, and present local `project_ids`
+/// inside `vault/transfers.json` (and push only when the set or machine name changed).
+pub fn record_local_machine_presence(
+    paths: &AppPaths,
+    config: &SyncConfig,
+    token: Option<&str>,
+    machine_id: &str,
+    local_project_ids: &BTreeSet<String>,
+) -> Result<bool> {
+    let effective = paths.with_config_overrides(config);
+    let _vault_lock = SyncLock::acquire_with_timeout(&effective, Duration::from_secs(10))?;
+
+    let git = GitEngine::new(&effective.vault_dir);
+    if !git.is_repo() {
+        return Ok(false);
+    }
+
+    let mut manifest = load_transfers_manifest(&effective)?;
+    let machine_name = effective_machine_name(config);
+    let current_os = OsKind::current().as_str().to_string();
+
+    let unchanged = manifest.machines.get(machine_id).is_some_and(|existing| {
+        existing.machine_name == machine_name
+            && existing.os == current_os
+            && &existing.project_ids == local_project_ids
+    });
+    if unchanged {
+        return Ok(false);
+    }
+
+    manifest.machines.insert(
+        machine_id.to_string(),
+        MachineRecord {
+            machine_id: machine_id.to_string(),
+            machine_name: machine_name.clone(),
+            os: current_os,
+            last_seen_at: Utc::now(),
+            project_ids: local_project_ids.clone(),
+        },
+    );
+    save_transfers_manifest(&effective, &manifest)?;
+    let msg = format!(
+        "machine({machine_name}): sync {} project(s)",
+        local_project_ids.len()
+    );
+    git.commit_all(&msg)?;
+    let _ = git.push(&config.git.branch, token);
+    Ok(true)
 }

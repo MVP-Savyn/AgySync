@@ -1,5 +1,5 @@
 use crate::config::{
-    atomic_write_str, current_machine_name, ensure_persisted_machine_id, load_config, AppPaths,
+    atomic_write_str, effective_machine_name, ensure_persisted_machine_id, load_config, AppPaths,
 };
 use crate::error::{AgySyncError, Result};
 use crate::logging::append_log;
@@ -689,7 +689,7 @@ pub fn process_upload_queue_with_callback(
     }
 
     let mut summary = QueueProcessSummary::default();
-    let machine_name = current_machine_name();
+    let machine_name = effective_machine_name(config);
     let machine_id = match config
         .machine_id
         .as_deref()
