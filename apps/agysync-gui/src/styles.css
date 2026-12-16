@@ -460,8 +460,8 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  padding: 20px 28px 0;
-  min-height: 52px;
+  padding: 36px 28px 0;
+  min-height: 64px;
 }
 
 .onboarding-step-dots {
@@ -971,6 +971,84 @@ body {
 }
 
 /* ============================================================================
+   Seamless Frameless Custom Titlebar (Right-aligned Traffic Light Controls)
+   ============================================================================ */
+
+.custom-titlebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 14px;
+  background: transparent;
+  user-select: none;
+}
+
+.titlebar-drag-spacer {
+  flex: 1;
+  height: 100%;
+}
+
+.window-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 4px;
+}
+
+.win-dot {
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  border-radius: 50%;
+  border: 0.5px solid rgba(0, 0, 0, 0.16);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform 140ms ease-out, filter 150ms ease-out;
+}
+
+.win-dot svg {
+  opacity: 0;
+  transition: opacity 130ms ease-out;
+}
+
+.window-controls:hover .win-dot svg,
+.win-dot:focus-visible svg {
+  opacity: 1;
+}
+
+.win-dot:hover {
+  transform: scale(1.08);
+  filter: brightness(1.06);
+}
+
+.win-dot:active {
+  transform: scale(0.92);
+  filter: brightness(0.92);
+}
+
+.win-dot-min {
+  background: #f5bf4f;
+  color: rgba(68, 44, 0, 0.88);
+}
+
+.win-dot-max {
+  background: #61c554;
+  color: rgba(11, 56, 11, 0.88);
+}
+
+.win-dot-close {
+  background: #ed6a5e;
+  color: rgba(74, 12, 8, 0.9);
+}
+
+/* ============================================================================
    Minimalist Main Screen — Left Profile Orbit + Right Borderless Project List
    ============================================================================ */
 
@@ -996,7 +1074,7 @@ body {
   flex-direction: column;
   justify-content: space-between;
   align-items: center;
-  padding: 28px 24px 22px;
+  padding: 40px 24px 22px;
   border-right: 1px solid var(--border-subtle);
   background: rgba(11, 15, 25, 0.28);
   text-align: center;
@@ -1096,15 +1174,24 @@ body {
 }
 
 .profile-brand-os {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 11px;
   font-weight: 600;
   color: var(--muted);
-  letter-spacing: 0.06em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
-  padding: 2px 10px;
+  padding: 3px 10px;
   border-radius: 999px;
   background: rgba(148, 163, 184, 0.12);
   border: 1px solid var(--border-subtle);
+}
+
+.os-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
 }
 
 .profile-center {
@@ -1663,7 +1750,7 @@ body {
   flex-direction: column;
   height: 100vh;
   overflow-y: auto;
-  padding: 28px 34px 32px;
+  padding: 40px 34px 32px;
   opacity: 1;
   transform: translate3d(0, 0, 0);
   transition:
@@ -1793,25 +1880,21 @@ body {
   box-shadow: 0 4px 14px rgba(59, 130, 246, 0.18);
 }
 
-.machine-pill-dot {
-  width: 6.5px;
-  height: 6.5px;
-  border-radius: 50%;
-  background: var(--muted);
-  opacity: 0.65;
+.machine-pill-os {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
   flex-shrink: 0;
-  transition: background-color 180ms ease-out, opacity 180ms ease-out, transform 180ms ease-out;
+  transition: color 180ms ease-out;
 }
 
-.machine-pill-dot.current {
-  background: var(--green);
-  opacity: 0.9;
+.machine-pill-os.current {
+  color: var(--text-strong);
 }
 
-.machine-pill.active .machine-pill-dot {
-  background: var(--primary);
-  opacity: 1;
-  transform: scale(1.15);
+.machine-pill.active .machine-pill-os {
+  color: var(--primary);
 }
 
 .machine-pill-name {
@@ -1930,7 +2013,8 @@ body {
 }
 
 .machine-section-title svg {
-  color: var(--primary);
+  color: var(--text-strong);
+  opacity: 0.85;
   flex-shrink: 0;
 }
 
@@ -1962,6 +2046,7 @@ body {
 .present-chip {
   display: inline-flex;
   align-items: center;
+  gap: 5px;
   padding: 2px 9px;
   border-radius: 999px;
   font-size: 11.5px;
@@ -1985,11 +2070,14 @@ body {
 }
 
 .inline-machine-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 10.5px;
   font-weight: 600;
   color: var(--muted);
   background: rgba(148, 163, 184, 0.12);
-  padding: 1px 7px;
+  padding: 2px 7px;
   border-radius: 999px;
 }
 
@@ -2453,7 +2541,8 @@ body {
 }
 
 .machine-setting-name svg {
-  color: var(--primary);
+  color: var(--text-strong);
+  opacity: 0.85;
   flex-shrink: 0;
 }
 

@@ -1,4 +1,7 @@
-use crate::config::{atomic_write_str, effective_machine_name, AppPaths};
+use crate::config::{
+    atomic_write_str, current_machine_name, effective_machine_name, is_bundle_from_current_machine,
+    AppPaths,
+};
 use crate::error::{AgySyncError, Result};
 use crate::git_engine::{GitEngine, PushOutcome};
 use crate::locking::SyncLock;
@@ -218,10 +221,70 @@ pub fn record_local_machine_presence(
 
     let mut manifest = load_transfers_manifest(&effective)?;
     let machine_name = effective_machine_name(config);
-    let current_os = OsKind::current().as_str().to_string();
+    let os_hostname = current_machine_name();
+    let current_os_enum = OsKind::current();
+    let current_os = current_os_enum.as_str().to_string();
+
+    // 1. Fold any migrated previous random machine IDs into the real hardware ID.
+    let mut reconciled = false;
+    for old_id in &config.previous_machine_ids {
+        if old_id != machine_id && manifest.machines.remove(old_id).is_some() {
+            reconciled = true;
+        }
+    }
+
+    // 2. Re-stamp any bundles from this physical desktop (including legacy `machine_id: None`
+    //    or pre-migration random IDs) with the real hardware ID and permanent display name.
+    let active_self_names: BTreeSet<String> = manifest
+        .bundles
+        .values()
+        .filter(|b| {
+            local_project_ids.contains(&b.project_id)
+                && is_bundle_from_current_machine(
+                    b,
+                    machine_id,
+                    config,
+                    &os_hostname,
+                    current_os_enum,
+                )
+        })
+        .map(|b| b.project_name.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut superseded_keys = Vec::new();
+    for (key, bundle) in &mut manifest.bundles {
+        if is_bundle_from_current_machine(
+            bundle,
+            machine_id,
+            config,
+            &os_hostname,
+            current_os_enum,
+        ) {
+            if !local_project_ids.contains(&bundle.project_id)
+                && active_self_names.contains(&bundle.project_name.trim().to_ascii_lowercase())
+            {
+                superseded_keys.push(key.clone());
+                continue;
+            }
+            if bundle.machine_id.as_deref() != Some(machine_id) {
+                bundle.machine_id = Some(machine_id.to_string());
+                reconciled = true;
+            }
+            if bundle.machine_name != machine_name {
+                bundle.machine_name = machine_name.clone();
+                reconciled = true;
+            }
+        }
+    }
+    for key in superseded_keys {
+        if manifest.bundles.remove(&key).is_some() {
+            reconciled = true;
+        }
+    }
 
     let unarchived = manifest.archived_machine_ids.remove(machine_id);
-    let unchanged = !unarchived
+    let unchanged = !reconciled
+        && !unarchived
         && manifest.machines.get(machine_id).is_some_and(|existing| {
             existing.machine_name == machine_name
                 && existing.os == current_os

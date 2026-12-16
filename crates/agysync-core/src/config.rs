@@ -1,9 +1,11 @@
 use crate::error::{AgySyncError, Result};
-use crate::models::SyncConfig;
+use crate::models::{BundleRecord, OsKind, SyncConfig};
 use directories::BaseDirs;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tempfile::NamedTempFile;
 
 /// Resolved filesystem locations for Antigravity and `agysync`.
@@ -228,10 +230,149 @@ pub fn effective_machine_name(config: &SyncConfig) -> String {
         .unwrap_or_else(current_machine_name)
 }
 
-/// Ensure `config.machine_id` is initialized and persisted to `config.toml` if newly generated.
+/// Read the real OS-level persistent hardware/machine identifier and return a privacy-safe
+/// deterministic SHA-256 fingerprint (`hw_<16hex>`).
+/// - Windows: `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`
+/// - Linux: `/etc/machine-id` (fallback `/var/lib/dbus/machine-id`)
+/// - macOS: `IOPlatformUUID` from `ioreg`
+pub fn detect_hardware_machine_id() -> Option<String> {
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let raw = read_raw_os_machine_id()?;
+            let normalized = raw.trim().to_ascii_lowercase();
+            if normalized.is_empty() {
+                return None;
+            }
+            let mut hasher = Sha256::new();
+            hasher.update(format!(
+                "agysync-hw-v1|{}|{}",
+                OsKind::current().as_str(),
+                normalized
+            ));
+            let digest = hex::encode(hasher.finalize());
+            Some(format!("hw_{}", &digest[..16]))
+        })
+        .clone()
+}
+
+#[cfg(target_os = "windows")]
+fn read_raw_os_machine_id() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Cryptography",
+            "/v",
+            "MachineGuid",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.to_ascii_lowercase().starts_with("machineguid") {
+            if let Some(guid) = trimmed.split_whitespace().last() {
+                if !guid.is_empty() {
+                    return Some(guid.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_raw_os_machine_id() -> Option<String> {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+        if let Ok(raw) = fs::read_to_string(path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn read_raw_os_machine_id() -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    let output = Command::new("ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if line.contains("IOPlatformUUID") {
+            if let Some(val) = line.split('=').nth(1) {
+                let cleaned = val.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+fn read_raw_os_machine_id() -> Option<String> {
+    None
+}
+
+/// Return true if a remote `BundleRecord` originated from this physical desktop — matching the
+/// real hardware ID, any migrated previous random ID, or legacy bundles uploaded before `machine_id`
+/// existed whose OS + hostname match this computer even if the user renamed it later.
+pub fn is_bundle_from_current_machine(
+    bundle: &BundleRecord,
+    current_machine_id: &str,
+    config: &SyncConfig,
+    os_hostname: &str,
+    current_os: OsKind,
+) -> bool {
+    if let Some(mid) = bundle
+        .machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if mid == current_machine_id || config.previous_machine_ids.iter().any(|old| old == mid) {
+            return true;
+        }
+        return false;
+    }
+
+    if bundle.source_os != current_os.as_str() {
+        return false;
+    }
+    let display = effective_machine_name(config);
+    bundle.machine_name.trim().eq_ignore_ascii_case(&display)
+        || bundle.machine_name.trim().eq_ignore_ascii_case(os_hostname)
+}
+
+/// Ensure `config.machine_id` is initialized to the real hardware desktop ID (migrating any older
+/// random `mach_...` ID into `previous_machine_ids`) and persisted to `config.toml` if updated.
 pub fn ensure_persisted_machine_id(paths: &AppPaths, config: &mut SyncConfig) -> String {
-    let (id, created) = config.ensure_machine_id();
-    if created {
+    let hw = detect_hardware_machine_id();
+    let (id, changed) = config.ensure_machine_id_with(hw.as_deref());
+    if changed {
         let _ = save_config(paths, config);
     }
     id
@@ -268,5 +409,69 @@ mod tests {
         save_config(&paths, &cfg).unwrap();
         let reloaded = load_config(&paths).unwrap();
         assert_eq!(reloaded, cfg);
+    }
+
+    #[test]
+    fn hardware_machine_id_migration_recognizes_legacy_and_renamed_self_bundles() {
+        use crate::models::{BundleProviderKind, BundleRecord};
+        use chrono::Utc;
+
+        let mut cfg = SyncConfig {
+            machine_id: Some("mach_oldrandom123456".to_string()),
+            machine_name: Some("MiPC".to_string()),
+            ..Default::default()
+        };
+
+        let (hw_id, changed) = cfg.ensure_machine_id_with(Some("hw_abcdef0123456789"));
+        assert!(changed);
+        assert_eq!(hw_id, "hw_abcdef0123456789");
+        assert_eq!(cfg.previous_machine_ids, vec!["mach_oldrandom123456"]);
+
+        // Re-running with same hardware ID is a no-op.
+        let (hw_id2, changed2) = cfg.ensure_machine_id_with(Some("hw_abcdef0123456789"));
+        assert!(!changed2);
+        assert_eq!(hw_id2, hw_id);
+
+        let make_bundle = |mid: Option<&str>, name: &str, os: &str| BundleRecord {
+            project_id: "proj_1".to_string(),
+            project_name: "Demo".to_string(),
+            git_remote: None,
+            source_os: os.to_string(),
+            machine_name: name.to_string(),
+            machine_id: mid.map(ToString::to_string),
+            created_at: Utc::now(),
+            provider: BundleProviderKind::GithubRelease,
+            is_public_link: false,
+            total_size_bytes: 100,
+            archive_sha256: "abc".to_string(),
+            github: None,
+            gofile: None,
+            parts: Vec::new(),
+        };
+
+        // Matches migrated previous ID
+        assert!(is_bundle_from_current_machine(
+            &make_bundle(Some("mach_oldrandom123456"), "OLDNAME", "windows"),
+            &hw_id,
+            &cfg,
+            "SAVIN",
+            OsKind::Windows,
+        ));
+        // Matches legacy null machine_id with OS hostname even after renaming to "MiPC"
+        assert!(is_bundle_from_current_machine(
+            &make_bundle(None, "SAVIN", "windows"),
+            &hw_id,
+            &cfg,
+            "SAVIN",
+            OsKind::Windows,
+        ));
+        // Does NOT match another computer's real hardware ID
+        assert!(!is_bundle_from_current_machine(
+            &make_bundle(Some("hw_9999999999999999"), "MacBook", "macos"),
+            &hw_id,
+            &cfg,
+            "SAVIN",
+            OsKind::Windows,
+        ));
     }
 }

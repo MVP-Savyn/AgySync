@@ -202,6 +202,8 @@ export interface ProjectsOverview {
   current_os: OsKind;
   current_machine_id: string;
   current_machine_name: string;
+  current_os_hostname: string;
+  self_machine_ids: string[];
   machines: MachineRecord[];
   projects: DiscoveredProject[];
   remote_bundles: BundleRecord[];

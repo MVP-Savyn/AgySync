@@ -13,8 +13,8 @@ use agysync_core::bundler::{
     ExtractOptions, ExtractOutcome,
 };
 use agysync_core::config::{
-    atomic_write_bytes, effective_machine_name, ensure_persisted_machine_id, load_config,
-    save_config, AppPaths,
+    atomic_write_bytes, effective_machine_name, ensure_persisted_machine_id,
+    is_bundle_from_current_machine, load_config, save_config, AppPaths,
 };
 use agysync_core::doctor::run_doctor;
 use agysync_core::git_engine::{CommitSummary, GitEngine};
@@ -130,6 +130,8 @@ pub struct ProjectsOverview {
     pub current_os: OsKind,
     pub current_machine_id: String,
     pub current_machine_name: String,
+    pub current_os_hostname: String,
+    pub self_machine_ids: Vec<String>,
     pub machines: Vec<MachineRecord>,
     pub projects: Vec<DiscoveredProject>,
     pub remote_bundles: Vec<BundleRecord>,
@@ -612,35 +614,48 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
         discover_projects(&effective, &cfg, Some(&manifest), &opts).unwrap_or_default();
 
     // Build unified machines catalog from `transfers.json.machines`, bundles, and this computer,
-    // excluding explicitly archived/retired machines (except never excluding the current computer).
+    // excluding archived machines and folding any migrated previous random IDs into this desktop's
+    // real hardware ID.
     let archived = &manifest.archived_machine_ids;
+    let mut self_machine_ids = vec![current_machine_id.clone()];
+    for old_id in &cfg.previous_machine_ids {
+        if !self_machine_ids.iter().any(|id| id == old_id) {
+            self_machine_ids.push(old_id.clone());
+        }
+    }
+
     let mut machines_map: std::collections::BTreeMap<String, MachineRecord> = manifest
         .machines
         .iter()
-        .filter(|(id, _)| *id == &current_machine_id || !archived.contains(id.as_str()))
+        .filter(|(id, _)| {
+            *id == &current_machine_id
+                || (!archived.contains(id.as_str())
+                    && !cfg.previous_machine_ids.iter().any(|old| old == id.as_str()))
+        })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     for bundle in manifest.bundles.values() {
-        let mid = match bundle
-            .machine_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(id) => id.to_string(),
-            None => {
-                if bundle.source_os == current_os.as_str()
-                    && (bundle.machine_name.eq_ignore_ascii_case(&current_machine_name)
-                        || bundle.machine_name.eq_ignore_ascii_case(&os_hostname))
-                {
-                    current_machine_id.clone()
-                } else {
-                    format!(
-                        "legacy:{}:{}",
-                        bundle.source_os,
-                        bundle.machine_name.trim().to_ascii_lowercase()
-                    )
-                }
+        let mid = if is_bundle_from_current_machine(
+            bundle,
+            &current_machine_id,
+            &cfg,
+            &os_hostname,
+            current_os,
+        ) {
+            current_machine_id.clone()
+        } else {
+            match bundle
+                .machine_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => id.to_string(),
+                None => format!(
+                    "legacy:{}:{}",
+                    bundle.source_os,
+                    bundle.machine_name.trim().to_ascii_lowercase()
+                ),
             }
         };
         if mid != current_machine_id && archived.contains(&mid) {
@@ -674,7 +689,7 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
         });
     cur_entry.machine_name = current_machine_name.clone();
     cur_entry.os = current_os.as_str().to_string();
-    cur_entry.project_ids = local_ids;
+    cur_entry.project_ids = local_ids.clone();
 
     let mut machines: Vec<MachineRecord> = machines_map.into_values().collect();
     machines.sort_by(|a, b| {
@@ -687,7 +702,23 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
         })
     });
 
-    let mut remote_bundles: Vec<BundleRecord> = manifest.bundles.into_values().collect();
+    let mut remote_bundles: Vec<BundleRecord> = manifest
+        .bundles
+        .into_values()
+        .map(|mut b| {
+            if is_bundle_from_current_machine(
+                &b,
+                &current_machine_id,
+                &cfg,
+                &os_hostname,
+                current_os,
+            ) {
+                b.machine_id = Some(current_machine_id.clone());
+                b.machine_name = current_machine_name.clone();
+            }
+            b
+        })
+        .collect();
     remote_bundles.sort_by(|a, b| {
         b.created_at
             .cmp(&a.created_at)
@@ -705,6 +736,8 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
         current_os,
         current_machine_id,
         current_machine_name,
+        current_os_hostname: os_hostname,
+        self_machine_ids,
         machines,
         projects,
         remote_bundles,

@@ -18,6 +18,8 @@
         "height": 680,
         "minWidth": 760,
         "minHeight": 560,
+        "decorations": false,
+        "shadow": true,
         "resizable": true,
         "visible": false
       }

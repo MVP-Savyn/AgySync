@@ -184,6 +184,8 @@ pub struct SyncConfig {
     #[serde(default)]
     pub machine_id: Option<String>,
     #[serde(default)]
+    pub previous_machine_ids: Vec<String>,
+    #[serde(default)]
     pub machine_name: Option<String>,
     pub default_projects_dir: Option<PathBuf>,
     pub paused: bool,
@@ -203,6 +205,7 @@ impl Default for SyncConfig {
             schema_version: 1,
             onboarding_completed: false,
             machine_id: None,
+            previous_machine_ids: Vec::new(),
             machine_name: None,
             default_projects_dir: None,
             paused: false,
@@ -224,9 +227,29 @@ impl SyncConfig {
         self.onboarding_completed || (authenticated && self.git.remote_url.is_some())
     }
 
-    /// Ensure this machine has a stable persistent identifier (`mach_<16hex>`).
-    /// Returns `(machine_id, was_newly_generated)`.
-    pub fn ensure_machine_id(&mut self) -> (String, bool) {
+    /// Ensure this machine has a stable persistent identifier, preferring the real OS hardware ID
+    /// (`hw_<16hex>`) when available and recording any previous random `mach_<16hex>` ID for
+    /// seamless migration without duplicating this computer in `transfers.json`.
+    /// Returns `(machine_id, was_updated)`.
+    pub fn ensure_machine_id_with(&mut self, hardware_id: Option<&str>) -> (String, bool) {
+        if let Some(hw) = hardware_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if self.machine_id.as_deref().map(str::trim) == Some(hw) {
+                return (hw.to_string(), false);
+            }
+            if let Some(prev) = self
+                .machine_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != hw)
+            {
+                if !self.previous_machine_ids.iter().any(|p| p == prev) {
+                    self.previous_machine_ids.push(prev.to_string());
+                }
+            }
+            self.machine_id = Some(hw.to_string());
+            return (hw.to_string(), true);
+        }
+
         if let Some(existing) = self.machine_id.as_deref() {
             let trimmed = existing.trim();
             if !trimmed.is_empty() {
@@ -237,6 +260,11 @@ impl SyncConfig {
         let id = format!("mach_{}", &raw[..16]);
         self.machine_id = Some(id.clone());
         (id, true)
+    }
+
+    /// Ensure this machine has a stable persistent identifier.
+    pub fn ensure_machine_id(&mut self) -> (String, bool) {
+        self.ensure_machine_id_with(None)
     }
 }
 

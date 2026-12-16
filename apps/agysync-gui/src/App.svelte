@@ -5,6 +5,8 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { disable as disableAutostart, enable as enableAutostart } from "@tauri-apps/plugin-autostart";
   import OnboardingWizard from "./lib/OnboardingWizard.svelte";
+  import OsIcon from "./lib/OsIcon.svelte";
+  import Titlebar from "./lib/Titlebar.svelte";
   import {
     api,
     type BundleProviderKind,
@@ -271,13 +273,21 @@
 
   function isFromThisMachine(bundle: BundleRecord): boolean {
     if (!projectsOverview) return false;
-    if (bundle.machine_id && projectsOverview.current_machine_id) {
-      return bundle.machine_id === projectsOverview.current_machine_id;
+    if (bundle.machine_id) {
+      if (projectsOverview.self_machine_ids.includes(bundle.machine_id)) {
+        return true;
+      }
+      if (projectsOverview.current_machine_id) {
+        return bundle.machine_id === projectsOverview.current_machine_id;
+      }
     }
+    if (bundle.source_os !== projectsOverview.current_os) {
+      return false;
+    }
+    const bName = bundle.machine_name.trim().toLowerCase();
     return (
-      bundle.source_os === projectsOverview.current_os &&
-      bundle.machine_name.trim().toLowerCase() ===
-        projectsOverview.current_machine_name.trim().toLowerCase()
+      bName === projectsOverview.current_machine_name.trim().toLowerCase() ||
+      bName === projectsOverview.current_os_hostname.trim().toLowerCase()
     );
   }
 
@@ -1199,6 +1209,8 @@
   <div class="ambient-orb ambient-orb-3"></div>
 </div>
 
+<Titlebar />
+
 {#if snapshot && showOnboarding}
   <OnboardingWizard
     {snapshot}
@@ -1225,7 +1237,8 @@
           <span class="brand-agy">Agy</span><span class="brand-sync">Sync</span>
         </h2>
         <span class="profile-brand-os" data-tauri-drag-region>
-          {projectsOverview?.current_machine_name ?? snapshot.suggested_machine_name} · {osLabel(projectsOverview?.current_os ?? "windows")}
+          <OsIcon os={projectsOverview?.current_os ?? "windows"} size={11} />
+          <span>{projectsOverview?.current_machine_name ?? snapshot.suggested_machine_name}</span>
         </span>
       </div>
 
@@ -1710,6 +1723,7 @@
                     <span class="detail-label">Subido desde</span>
                     {#if latestBundle}
                       <span class="detail-value">
+                        <OsIcon os={latestBundle.source_os} size={13} />
                         {latestBundle.machine_name}
                         <span class="detail-chip">
                           {isFromThisMachine(latestBundle)
@@ -1732,6 +1746,7 @@
                             class:current={m.machine_id === projectsOverview?.current_machine_id}
                             title={`${m.machine_name} (${osLabel(m.os)})`}
                           >
+                            <OsIcon os={m.os} size={11} />
                             {m.machine_name}
                           </span>
                         {/each}
@@ -1805,7 +1820,10 @@
                 {#if !groupByMachine && presentMachines.length > 0}
                   <div class="inline-machine-tags">
                     {#each presentMachines as m (m.machine_id)}
-                      <span class="inline-machine-tag">{m.machine_name}</span>
+                      <span class="inline-machine-tag">
+                        <OsIcon os={m.os} size={10} />
+                        {m.machine_name}
+                      </span>
                     {/each}
                   </div>
                 {/if}
@@ -1919,7 +1937,9 @@
                   title={`${machine.machine_name} · ${osLabel(machine.os)} · ${formatLastSeen(machine, isCurrent)}`}
                   onclick={() => toggleMachineFilter(machine.machine_id)}
                 >
-                  <span class="machine-pill-dot" class:current={isCurrent}></span>
+                  <span class="machine-pill-os" class:current={isCurrent}>
+                    <OsIcon os={machine.os} size={12} />
+                  </span>
                   <span class="machine-pill-name">{machine.machine_name}</span>
                   <span class="machine-pill-count">{machine.project_ids.length}</span>
                 </button>
@@ -2080,13 +2100,10 @@
               <section class="machine-section">
                 <div class="machine-section-header">
                   <div class="machine-section-title">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
-                      <rect x="3" y="4" width="18" height="12" rx="2.5" />
-                      <path stroke-linecap="round" d="M8 20h8M12 16v4" />
-                    </svg>
+                    <OsIcon os={section.machine.os} size={14} />
                     <span>{section.machine.machine_name}</span>
                     <span class="machine-section-os">
-                      {osLabel(section.machine.os)} · {formatLastSeen(section.machine, section.isCurrent)}
+                      {formatLastSeen(section.machine, section.isCurrent)}
                     </span>
                     {#if section.isCurrent}
                       <span class="detail-chip">Este equipo</span>
@@ -2293,10 +2310,7 @@
                   <div class="machine-setting-item">
                     <div class="machine-setting-info">
                       <div class="machine-setting-name">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
-                          <rect x="3" y="4" width="18" height="12" rx="2.5" />
-                          <path stroke-linecap="round" d="M8 20h8M12 16v4" />
-                        </svg>
+                        <OsIcon os={m.os} size={13.5} />
                         <span>{m.machine_name}</span>
                         {#if isCurrent}
                           <span class="detail-chip">Este equipo</span>
