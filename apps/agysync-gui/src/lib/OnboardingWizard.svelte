@@ -191,7 +191,27 @@
     try {
       await openUrl(authUrl);
     } catch {
-      authError = "No pudimos abrir el navegador automáticamente. Copia el enlace o inténtalo de nuevo.";
+      authError = "No pudimos abrir el navegador automáticamente. Copia el enlace de abajo o inténtalo de nuevo.";
+    }
+  }
+
+  async function copyAuthUrl() {
+    if (!authUrl) return;
+    try {
+      await navigator.clipboard.writeText(authUrl);
+      authError = null;
+    } catch {
+      // Ignore clipboard failure
+    }
+  }
+
+  async function copyAuthCode() {
+    if (!authUserCode) return;
+    try {
+      await navigator.clipboard.writeText(authUserCode);
+      authCodeCopied = true;
+    } catch {
+      // Ignore clipboard failure
     }
   }
 
@@ -524,7 +544,15 @@
                 <div class="muted" style="max-width: 360px">
                   Introduce este código en la página de GitHub que acabamos de abrir{authCodeCopied ? " (ya lo copiamos por ti)" : ""}:
                 </div>
-                <div class="code-box" style="width: 100%; margin: 4px 0">{authUserCode}</div>
+                <button
+                  type="button"
+                  class="code-box"
+                  style="width: 100%; margin: 4px 0; cursor: pointer"
+                  title="Pulsa para copiar el código"
+                  onclick={copyAuthCode}
+                >
+                  {authUserCode}
+                </button>
               {:else}
                 <div class="muted">
                   En cuanto confirmes el acceso, continuaremos automáticamente.
@@ -535,6 +563,9 @@
                 {#if authUrl}
                   <button class="onboarding-link-btn" onclick={reopenAuthTab}>
                     Volver a abrir pestaña
+                  </button>
+                  <button class="onboarding-link-btn" onclick={copyAuthUrl}>
+                    Copiar enlace
                   </button>
                 {/if}
                 <button class="onboarding-link-btn" onclick={cancelGitHubLogin}>

@@ -6,7 +6,7 @@ use agysync_core::auth::{
     resolve_github_client_id, resolve_github_client_secret, resolve_oauth_callback_port,
     resolve_oauth_exchange_url, store_authorized_user, supports_automatic_browser_oauth,
     DeviceCodeResponse, DevicePollResult, EnsureRepoResult, GitHubAuthClient, KeyringSecretStore,
-    LoopbackOAuthServer, PkceParameters, SecretStore,
+    LoopbackOAuthServer, PkceParameters, SecretStore, FALLBACK_PUBLIC_GITHUB_CLIENT_ID,
 };
 use agysync_core::bundler::{
     extract_and_link_project, rewrite_antigravity_memory_paths, upsert_project_workspace_mapping,
@@ -410,7 +410,8 @@ pub fn start_github_device_login(
             save_config(&paths, &cfg).map_err(err_str)?;
         }
     }
-    let client_id = resolve_github_client_id(&cfg.auth).map_err(err_str)?;
+    let client_id = resolve_github_client_id(&cfg.auth)
+        .unwrap_or_else(|_| FALLBACK_PUBLIC_GITHUB_CLIENT_ID.to_string());
     let client = GitHubAuthClient::new().map_err(err_str)?;
     client.start_device_flow(&client_id).map_err(err_str)
 }
@@ -429,7 +430,8 @@ pub fn poll_github_device_login(
 ) -> Result<DevicePollStatus, String> {
     let paths = AppPaths::detect().map_err(err_str)?;
     let mut cfg = load_config(&paths).map_err(err_str)?;
-    let client_id = resolve_github_client_id(&cfg.auth).map_err(err_str)?;
+    let client_id = resolve_github_client_id(&cfg.auth)
+        .unwrap_or_else(|_| FALLBACK_PUBLIC_GITHUB_CLIENT_ID.to_string());
     let client = GitHubAuthClient::new().map_err(err_str)?;
 
     match client
@@ -1369,21 +1371,55 @@ pub fn start_onboarding_github_login(
         });
     }
 
-    // 2. Zero-config automatic login via system GitHub authenticators (GitHub CLI / Git Credential Manager).
-    // Works out of the box with 1 click without needing a custom OAuth App Client ID.
-    let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut guard) = oauth_cancel_slot().lock() {
-        *guard = Some(Arc::clone(&cancel));
+    // 2. Zero-config login via system GitHub authenticators (GitHub CLI / Git Credential Manager)
+    //    when available on this OS (standard on Windows/macOS).
+    if has_system_github_helper(force_fresh) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = oauth_cancel_slot().lock() {
+            *guard = Some(Arc::clone(&cancel));
+        }
+        let handle = app.clone();
+
+        std::thread::spawn(move || {
+            let outcome = authenticate_via_system_github(&client, &cancel, force_fresh);
+            clear_cancel_if_matching(&cancel);
+            emit_onboarding_auth_event(&handle, outcome);
+        });
+
+        return Ok(OnboardingAuthStart::SystemBrowserHelper);
     }
-    let handle = app.clone();
 
-    std::thread::spawn(move || {
-        let outcome = authenticate_via_system_github(&client, &cancel, force_fresh);
-        clear_cancel_if_matching(&cancel);
-        emit_onboarding_auth_event(&handle, outcome);
-    });
+    // 3. Cross-platform fallback (e.g. Linux/CachyOS where `git` does not bundle GCM):
+    //    GitHub Device Flow opens the browser directly with zero external dependencies.
+    let resp = client
+        .start_device_flow(FALLBACK_PUBLIC_GITHUB_CLIENT_ID)
+        .map_err(err_str)?;
+    Ok(OnboardingAuthStart::DeviceFlow {
+        authorize_url: resp.verification_uri,
+        user_code: resp.user_code,
+        device_code: resp.device_code,
+        interval: resp.interval,
+    })
+}
 
-    Ok(OnboardingAuthStart::SystemBrowserHelper)
+fn has_system_github_helper(force_fresh: bool) -> bool {
+    if !force_fresh && try_gh_cli_token().is_some() {
+        return true;
+    }
+    has_git_credential_manager()
+}
+
+fn has_git_credential_manager() -> bool {
+    let mut cmd = Command::new("git");
+    cmd.args(["credential-manager", "--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn clear_cancel_if_matching(cancel: &Arc<AtomicBool>) {
@@ -1582,7 +1618,8 @@ pub fn cancel_onboarding_github_login() -> Result<(), String> {
 pub fn poll_onboarding_device_auth(device_code: String) -> Result<OnboardingDevicePoll, String> {
     let paths = AppPaths::detect().map_err(err_str)?;
     let mut cfg = load_config(&paths).map_err(err_str)?;
-    let client_id = resolve_github_client_id(&cfg.auth).map_err(err_str)?;
+    let client_id = resolve_github_client_id(&cfg.auth)
+        .unwrap_or_else(|_| FALLBACK_PUBLIC_GITHUB_CLIENT_ID.to_string());
     let client = GitHubAuthClient::new().map_err(err_str)?;
 
     match client

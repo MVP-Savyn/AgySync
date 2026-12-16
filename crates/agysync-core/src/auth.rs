@@ -27,6 +27,10 @@ pub const KEYRING_ACCOUNT: &str = "github_oauth_token";
 pub const GITHUB_OAUTH_BASE: &str = "https://github.com";
 pub const GITHUB_API_BASE: &str = "https://api.github.com";
 pub const DEFAULT_OAUTH_CALLBACK_PORT: u16 = 42819;
+/// Public OAuth App Client ID (Device Flow enabled, no secret required) used as a zero-config
+/// fallback on platforms without Git Credential Manager (such as Linux/CachyOS) when no custom
+/// `AGYSYNC_GITHUB_CLIENT_ID` is baked into the build.
+pub const FALLBACK_PUBLIC_GITHUB_CLIENT_ID: &str = "178c6fc778ccc68e1d6a";
 pub const USER_AGENT: &str = concat!("agysync/", env!("CARGO_PKG_VERSION"));
 
 /// Abstract credential store enabling OS keyring in production and in-memory isolation in tests.
