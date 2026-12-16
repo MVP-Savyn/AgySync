@@ -422,6 +422,8 @@ pub struct TransfersManifest {
     pub bundles: BTreeMap<String, BundleRecord>,
     #[serde(default)]
     pub machines: BTreeMap<String, MachineRecord>,
+    #[serde(default)]
+    pub archived_machine_ids: std::collections::BTreeSet<String>,
 }
 
 impl Default for TransfersManifest {
@@ -430,6 +432,7 @@ impl Default for TransfersManifest {
             schema_version: 1,
             bundles: BTreeMap::new(),
             machines: BTreeMap::new(),
+            archived_machine_ids: std::collections::BTreeSet::new(),
         }
     }
 }

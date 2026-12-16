@@ -5,8 +5,9 @@ pub mod transfers_manifest;
 pub use github_releases::{parse_github_owner_repo, CreatedRelease, GitHubReleasesClient};
 pub use gofile::{watch_downloads_for_file, GofileClient, GofileDownloadOutcome};
 pub use transfers_manifest::{
-    commit_and_push_bundle_record, commit_and_push_bundle_records_batch, load_transfers_manifest,
-    record_local_machine_presence, save_transfers_manifest,
+    archive_machine_in_manifest, commit_and_push_bundle_record,
+    commit_and_push_bundle_records_batch, load_transfers_manifest, record_local_machine_presence,
+    save_transfers_manifest,
 };
 
 use crate::bundler::{archive_project_streaming, ArchiveOptions};

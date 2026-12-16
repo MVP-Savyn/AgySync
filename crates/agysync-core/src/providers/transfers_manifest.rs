@@ -220,11 +220,13 @@ pub fn record_local_machine_presence(
     let machine_name = effective_machine_name(config);
     let current_os = OsKind::current().as_str().to_string();
 
-    let unchanged = manifest.machines.get(machine_id).is_some_and(|existing| {
-        existing.machine_name == machine_name
-            && existing.os == current_os
-            && &existing.project_ids == local_project_ids
-    });
+    let unarchived = manifest.archived_machine_ids.remove(machine_id);
+    let unchanged = !unarchived
+        && manifest.machines.get(machine_id).is_some_and(|existing| {
+            existing.machine_name == machine_name
+                && existing.os == current_os
+                && &existing.project_ids == local_project_ids
+        });
     if unchanged {
         return Ok(false);
     }
@@ -246,5 +248,36 @@ pub fn record_local_machine_presence(
     );
     git.commit_all(&msg)?;
     let _ = git.push(&config.git.branch, token);
+    Ok(true)
+}
+
+/// Archive/retire an old machine from `vault/transfers.json` without deleting any cloud project bundles.
+pub fn archive_machine_in_manifest(
+    paths: &AppPaths,
+    config: &SyncConfig,
+    token: Option<&str>,
+    machine_id: &str,
+) -> Result<bool> {
+    let trimmed = machine_id.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let effective = paths.with_config_overrides(config);
+    let _vault_lock = SyncLock::acquire_with_timeout(&effective, Duration::from_secs(10))?;
+
+    let mut manifest = load_transfers_manifest(&effective)?;
+    let removed = manifest.machines.remove(trimmed).is_some();
+    let marked = manifest.archived_machine_ids.insert(trimmed.to_string());
+    if !removed && !marked {
+        return Ok(false);
+    }
+
+    save_transfers_manifest(&effective, &manifest)?;
+    let git = GitEngine::new(&effective.vault_dir);
+    if git.is_repo() {
+        let msg = format!("machine({trimmed}): archive retired machine");
+        git.commit_all(&msg)?;
+        let _ = git.push(&config.git.branch, token);
+    }
     Ok(true)
 }

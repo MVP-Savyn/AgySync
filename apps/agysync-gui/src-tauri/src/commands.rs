@@ -26,9 +26,9 @@ use agysync_core::models::{
 };
 use agysync_core::projects::{discover_projects, ProjectDiscoveryOptions};
 use agysync_core::providers::{
-    download_bundle_to_dir, load_transfers_manifest, record_local_machine_presence,
-    BundleDownloadResult, GitHubReleasesClient, GofileClient, GofileDownloadOutcome,
-    GOFILE_PRIVACY_WARNING,
+    archive_machine_in_manifest, download_bundle_to_dir, load_transfers_manifest,
+    record_local_machine_presence, BundleDownloadResult, GitHubReleasesClient, GofileClient,
+    GofileDownloadOutcome, GOFILE_PRIVACY_WARNING,
 };
 use agysync_core::queue::{
     cancel_all_active_uploads, cancel_upload_job, dismiss_upload_job,
@@ -611,8 +611,15 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
     let projects =
         discover_projects(&effective, &cfg, Some(&manifest), &opts).unwrap_or_default();
 
-    // Build unified machines catalog from `transfers.json.machines`, bundles, and this computer.
-    let mut machines_map = manifest.machines.clone();
+    // Build unified machines catalog from `transfers.json.machines`, bundles, and this computer,
+    // excluding explicitly archived/retired machines (except never excluding the current computer).
+    let archived = &manifest.archived_machine_ids;
+    let mut machines_map: std::collections::BTreeMap<String, MachineRecord> = manifest
+        .machines
+        .iter()
+        .filter(|(id, _)| *id == &current_machine_id || !archived.contains(id.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     for bundle in manifest.bundles.values() {
         let mid = match bundle
             .machine_id
@@ -636,6 +643,9 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
                 }
             }
         };
+        if mid != current_machine_id && archived.contains(&mid) {
+            continue;
+        }
         let entry = machines_map
             .entry(mid.clone())
             .or_insert_with(|| MachineRecord {
@@ -1687,6 +1697,31 @@ pub async fn set_permanent_machine_name(machine_name: String) -> Result<String, 
             );
         }
         Ok(cleaned)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn archive_machine(
+    app: AppHandle,
+    machine_id: String,
+) -> Result<ProjectsOverview, String> {
+    run_blocking(move || {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let mut cfg = load_config(&paths).map_err(err_str)?;
+        let current_id = ensure_persisted_machine_id(&paths, &mut cfg);
+        let trimmed = machine_id.trim();
+        if trimmed.is_empty() {
+            return Err("Identificador de equipo inválido.".to_string());
+        }
+        if trimmed == current_id {
+            return Err("No puedes retirar el equipo actual.".to_string());
+        }
+        let store = KeyringSecretStore::default();
+        let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
+        archive_machine_in_manifest(&paths, &cfg, token.as_deref(), trimmed).map_err(err_str)?;
+        let _ = app.emit("agysync:refresh", ());
+        build_projects_overview_sync()
     })
     .await
 }

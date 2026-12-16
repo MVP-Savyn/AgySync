@@ -790,61 +790,108 @@ body {
 }
 
 /* ============================================================================
-   Living Ambient Blue Gradient Backdrop (Slow GPU-Composited Drift)
+   Living Ambient Gradient Backdrop (Fluid GPU-Composited Drift + Custom Colors)
    ============================================================================ */
 
 .ambient-canvas {
+  --grad-c1: #3b82f6;
+  --grad-c2: #0ea5e9;
+  --grad-c3: #6366f1;
   position: fixed;
   inset: 0;
   z-index: 0;
   overflow: hidden;
   pointer-events: none;
-  background: radial-gradient(
-      115% 85% at 18% 12%,
-      rgba(30, 64, 175, 0.24) 0%,
-      rgba(15, 23, 42, 0) 62%
-    ),
-    radial-gradient(
-      95% 85% at 86% 88%,
-      rgba(14, 165, 233, 0.14) 0%,
-      rgba(11, 15, 25, 0) 60%
-    ),
-    var(--bg);
+  background-color: var(--bg);
+}
+
+.ambient-wash {
+  position: absolute;
+  inset: -25%;
+  background: linear-gradient(
+    125deg,
+    color-mix(in srgb, var(--grad-c1) 24%, transparent) 0%,
+    transparent 36%,
+    color-mix(in srgb, var(--grad-c2) 20%, transparent) 64%,
+    color-mix(in srgb, var(--grad-c3) 22%, transparent) 100%
+  );
+  background-size: 220% 220%;
+  animation: agyWashFlow 16s ease-in-out infinite alternate;
+  transition: background 500ms ease;
 }
 
 .ambient-orb {
   position: absolute;
   border-radius: 50%;
-  filter: blur(88px);
+  filter: blur(78px);
   will-change: transform;
+  transition: background 500ms ease;
 }
 
 .ambient-orb-1 {
-  width: 560px;
-  height: 560px;
-  top: -190px;
-  left: -140px;
+  width: 60vw;
+  max-width: 640px;
+  min-width: 380px;
+  height: 60vw;
+  max-height: 640px;
+  min-height: 380px;
+  top: -18%;
+  left: -12%;
   background: radial-gradient(
     circle,
-    rgba(59, 130, 246, 0.28) 0%,
-    rgba(37, 99, 235, 0.14) 45%,
-    transparent 72%
+    color-mix(in srgb, var(--grad-c1) 44%, transparent) 0%,
+    color-mix(in srgb, var(--grad-c1) 18%, transparent) 48%,
+    transparent 74%
   );
-  animation: agyAuroraDriftA 22s ease-in-out infinite alternate;
+  animation: agyAuroraDriftA 13s ease-in-out infinite alternate;
 }
 
 .ambient-orb-2 {
-  width: 520px;
-  height: 520px;
-  bottom: -210px;
-  right: -130px;
+  width: 58vw;
+  max-width: 620px;
+  min-width: 360px;
+  height: 58vw;
+  max-height: 620px;
+  min-height: 360px;
+  bottom: -20%;
+  right: -12%;
   background: radial-gradient(
     circle,
-    rgba(56, 189, 248, 0.2) 0%,
-    rgba(29, 78, 216, 0.14) 48%,
+    color-mix(in srgb, var(--grad-c2) 40%, transparent) 0%,
+    color-mix(in srgb, var(--grad-c2) 16%, transparent) 50%,
     transparent 74%
   );
-  animation: agyAuroraDriftB 28s ease-in-out infinite alternate;
+  animation: agyAuroraDriftB 16s ease-in-out infinite alternate;
+}
+
+.ambient-orb-3 {
+  width: 46vw;
+  max-width: 500px;
+  min-width: 300px;
+  height: 46vw;
+  max-height: 500px;
+  min-height: 300px;
+  top: 24%;
+  left: 30%;
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--grad-c3) 34%, transparent) 0%,
+    color-mix(in srgb, var(--grad-c3) 12%, transparent) 50%,
+    transparent 74%
+  );
+  animation: agyAuroraDriftC 11s ease-in-out infinite alternate;
+}
+
+@keyframes agyWashFlow {
+  0% {
+    background-position: 0% 15%;
+  }
+  50% {
+    background-position: 100% 85%;
+  }
+  100% {
+    background-position: 20% 100%;
+  }
 }
 
 @keyframes agyAuroraDriftA {
@@ -852,10 +899,10 @@ body {
     transform: translate3d(0, 0, 0) scale(1);
   }
   50% {
-    transform: translate3d(140px, 95px, 0) scale(1.12);
+    transform: translate3d(26vw, 18vh, 0) scale(1.16);
   }
   100% {
-    transform: translate3d(60px, 165px, 0) scale(0.96);
+    transform: translate3d(12vw, 38vh, 0) scale(0.94);
   }
 }
 
@@ -864,42 +911,60 @@ body {
     transform: translate3d(0, 0, 0) scale(1);
   }
   50% {
-    transform: translate3d(-150px, -85px, 0) scale(1.14);
+    transform: translate3d(-28vw, -22vh, 0) scale(1.18);
   }
   100% {
-    transform: translate3d(-70px, -160px, 0) scale(0.95);
+    transform: translate3d(-14vw, -40vh, 0) scale(0.92);
+  }
+}
+
+@keyframes agyAuroraDriftC {
+  0% {
+    transform: translate3d(-12vw, 10vh, 0) scale(0.92);
+  }
+  50% {
+    transform: translate3d(16vw, -16vh, 0) scale(1.18);
+  }
+  100% {
+    transform: translate3d(-6vw, -10vh, 0) scale(1.04);
   }
 }
 
 @media (prefers-color-scheme: light) {
-  .ambient-canvas {
-    background: radial-gradient(
-        115% 85% at 18% 12%,
-        rgba(59, 130, 246, 0.13) 0%,
-        rgba(247, 249, 252, 0) 62%
-      ),
-      radial-gradient(
-        95% 85% at 86% 88%,
-        rgba(14, 165, 233, 0.1) 0%,
-        rgba(247, 249, 252, 0) 60%
-      ),
-      var(--bg);
+  .ambient-wash {
+    background: linear-gradient(
+      125deg,
+      color-mix(in srgb, var(--grad-c1) 16%, transparent) 0%,
+      transparent 38%,
+      color-mix(in srgb, var(--grad-c2) 14%, transparent) 66%,
+      color-mix(in srgb, var(--grad-c3) 15%, transparent) 100%
+    );
+    background-size: 220% 220%;
   }
 
   .ambient-orb-1 {
     background: radial-gradient(
       circle,
-      rgba(59, 130, 246, 0.2) 0%,
-      rgba(96, 165, 250, 0.1) 46%,
-      transparent 72%
+      color-mix(in srgb, var(--grad-c1) 28%, transparent) 0%,
+      color-mix(in srgb, var(--grad-c1) 12%, transparent) 48%,
+      transparent 74%
     );
   }
 
   .ambient-orb-2 {
     background: radial-gradient(
       circle,
-      rgba(14, 165, 233, 0.16) 0%,
-      rgba(37, 99, 235, 0.08) 48%,
+      color-mix(in srgb, var(--grad-c2) 26%, transparent) 0%,
+      color-mix(in srgb, var(--grad-c2) 10%, transparent) 50%,
+      transparent 74%
+    );
+  }
+
+  .ambient-orb-3 {
+    background: radial-gradient(
+      circle,
+      color-mix(in srgb, var(--grad-c3) 22%, transparent) 0%,
+      color-mix(in srgb, var(--grad-c3) 8%, transparent) 50%,
       transparent 74%
     );
   }
@@ -1232,9 +1297,218 @@ body {
 .profile-footer {
   width: 100%;
   display: flex;
-  justify-content: flex-start;
+  justify-content: space-between;
   align-items: center;
   padding-top: 8px;
+}
+
+.color-picker-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Minimalist bordered circle showing the active ambient gradient */
+.color-dot-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.72);
+  box-shadow:
+    0 0 0 1px rgba(15, 23, 42, 0.45),
+    0 2px 10px rgba(0, 0, 0, 0.28);
+  cursor: pointer;
+  transition: transform 170ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms ease-out, border-color 180ms ease-out;
+}
+
+.color-dot-btn:hover {
+  transform: scale(1.12);
+  border-color: #ffffff;
+  box-shadow:
+    0 0 0 2px rgba(255, 255, 255, 0.2),
+    0 4px 14px rgba(0, 0, 0, 0.35);
+}
+
+.color-dot-btn:active {
+  transform: scale(0.94);
+}
+
+.color-dot-btn.open {
+  transform: scale(1.1);
+  border-color: #ffffff;
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+
+@media (prefers-color-scheme: light) {
+  .color-dot-btn {
+    border-color: rgba(255, 255, 255, 0.95);
+    box-shadow:
+      0 0 0 1.5px rgba(15, 23, 42, 0.22),
+      0 2px 8px rgba(15, 23, 42, 0.16);
+  }
+
+  .color-dot-btn:hover {
+    box-shadow:
+      0 0 0 2px rgba(37, 99, 235, 0.35),
+      0 4px 12px rgba(15, 23, 42, 0.2);
+  }
+}
+
+.color-popover {
+  position: absolute;
+  bottom: 34px;
+  right: 0;
+  width: 196px;
+  padding: 12px 13px;
+  border-radius: 14px;
+  background: rgba(17, 24, 39, 0.88);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.44);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  z-index: 40;
+  text-align: left;
+  animation: agyExpandIn 170ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-color-scheme: light) {
+  .color-popover {
+    background: rgba(255, 255, 255, 0.92);
+    border-color: rgba(15, 23, 42, 0.12);
+    box-shadow: 0 14px 34px rgba(15, 23, 42, 0.14);
+  }
+}
+
+.color-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.color-popover-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.color-popover-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.color-random-dot {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.78);
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.35);
+  cursor: pointer;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease-out;
+}
+
+.color-random-dot:hover {
+  transform: scale(1.14) rotate(90deg);
+  border-color: #ffffff;
+}
+
+.color-random-dot:active {
+  transform: scale(0.92) rotate(180deg);
+}
+
+.color-reset-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 150ms ease-out, color 150ms ease-out;
+}
+
+.color-reset-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-strong);
+}
+
+.color-presets-row {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 7px;
+  justify-items: center;
+}
+
+.color-preset-dot {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.38);
+  cursor: pointer;
+  transition: transform 150ms ease-out, border-color 150ms ease-out, box-shadow 150ms ease-out;
+}
+
+.color-preset-dot:hover {
+  transform: scale(1.15);
+  border-color: rgba(255, 255, 255, 0.85);
+}
+
+.color-preset-dot.active {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px var(--primary);
+}
+
+.color-manual-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.color-swatch-input {
+  position: relative;
+  height: 28px;
+  border-radius: 9px;
+  background: rgba(148, 163, 184, 0.1);
+  border: 1px solid var(--border-subtle);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: border-color 150ms ease-out, transform 130ms ease-out;
+}
+
+.color-swatch-input:hover {
+  border-color: var(--border);
+  transform: translateY(-1px);
+}
+
+.color-swatch-circle {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.7);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+.color-swatch-input input[type="color"] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  cursor: pointer;
 }
 
 .sync-controls {
@@ -1560,6 +1834,14 @@ body {
 .machine-pill.active .machine-pill-count {
   background: rgba(59, 130, 246, 0.22);
   color: var(--primary);
+}
+
+.machine-pill.remote-only-pill {
+  border-style: dashed;
+}
+
+.machine-pill.remote-only-pill.active {
+  border-style: solid;
 }
 
 .machine-clear-btn {
@@ -2126,6 +2408,65 @@ body {
   outline: none;
   border-color: var(--primary);
   box-shadow: 0 0 0 3px var(--primary-soft);
+}
+
+.setting-group {
+  padding: 16px 12px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.setting-group-head {
+  margin-bottom: 10px;
+}
+
+.machines-settings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.machine-setting-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.07);
+  border: 1px solid var(--border-subtle);
+}
+
+.machine-setting-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.machine-setting-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.machine-setting-name svg {
+  color: var(--primary);
+  flex-shrink: 0;
+}
+
+.machine-setting-meta {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.machine-archive-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .toast-close-btn {

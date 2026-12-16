@@ -42,10 +42,126 @@
   let expandedProjectId = $state<string | null>(null);
   let optimisticUploadingIds = $state<string[]>([]);
   let selectedMachineIds = $state<string[]>([]);
+  let onlyRemoteFilter = $state(false);
   let groupByMachine = $state(false);
   let machineNameDraft = $state("");
   let savingMachineName = $state(false);
+  let archivingConfirmId = $state<string | null>(null);
+  let archivingMachineId = $state<string | null>(null);
   let selectedDownloadOs = $state<Record<string, OsKind>>({});
+
+  // Living ambient background palette (persisted in localStorage)
+  interface AmbientPalette {
+    c1: string;
+    c2: string;
+    c3: string;
+  }
+
+  const DEFAULT_AMBIENT_PALETTE: AmbientPalette = {
+    c1: "#3b82f6",
+    c2: "#0ea5e9",
+    c3: "#6366f1",
+  };
+
+  const AMBIENT_PRESETS: Array<{ name: string; palette: AmbientPalette }> = [
+    { name: "Océano", palette: { c1: "#3b82f6", c2: "#0ea5e9", c3: "#6366f1" } },
+    { name: "Aurora", palette: { c1: "#8b5cf6", c2: "#06b6d4", c3: "#ec4899" } },
+    { name: "Esmeralda", palette: { c1: "#10b981", c2: "#0ea5e9", c3: "#14b8a6" } },
+    { name: "Atardecer", palette: { c1: "#f97316", c2: "#ec4899", c3: "#8b5cf6" } },
+    { name: "Ciber", palette: { c1: "#06b6d4", c2: "#2563eb", c3: "#22d3ee" } },
+    { name: "Rubí", palette: { c1: "#f43f5e", c2: "#a855f7", c3: "#fb7185" } },
+  ];
+
+  const PALETTE_STORAGE_KEY = "agysync:ambient-palette";
+
+  function loadStoredPalette(): AmbientPalette {
+    if (typeof window === "undefined") return { ...DEFAULT_AMBIENT_PALETTE };
+    try {
+      const raw = window.localStorage.getItem(PALETTE_STORAGE_KEY);
+      if (!raw) return { ...DEFAULT_AMBIENT_PALETTE };
+      const parsed = JSON.parse(raw) as Partial<AmbientPalette>;
+      const hex = /^#[0-9a-fA-F]{6}$/;
+      if (parsed.c1 && parsed.c2 && parsed.c3 && hex.test(parsed.c1) && hex.test(parsed.c2) && hex.test(parsed.c3)) {
+        return { c1: parsed.c1, c2: parsed.c2, c3: parsed.c3 };
+      }
+    } catch {
+      // Ignore malformed storage
+    }
+    return { ...DEFAULT_AMBIENT_PALETTE };
+  }
+
+  let ambientPalette = $state<AmbientPalette>(loadStoredPalette());
+  let colorPopoverOpen = $state(false);
+  let lastRandomHue = 215;
+
+  function persistAmbientPalette(next: AmbientPalette) {
+    ambientPalette = next;
+    try {
+      window.localStorage.setItem(PALETTE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  function hslToHex(h: number, s: number, l: number): string {
+    const sNorm = s / 100;
+    const lNorm = l / 100;
+    const c = (1 - Math.abs(2 * lNorm - 1)) * sNorm;
+    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+    const m = lNorm - c / 2;
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    if (h < 60) {
+      r = c;
+      g = x;
+    } else if (h < 120) {
+      r = x;
+      g = c;
+    } else if (h < 180) {
+      g = c;
+      b = x;
+    } else if (h < 240) {
+      g = x;
+      b = c;
+    } else if (h < 300) {
+      r = x;
+      b = c;
+    } else {
+      r = c;
+      b = x;
+    }
+    const toHex = (v: number) =>
+      Math.round((v + m) * 255)
+        .toString(16)
+        .padStart(2, "0");
+    return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+  }
+
+  function randomizeAmbientPalette() {
+    // Shift hue noticeably from previous value while preserving smooth analogous harmony
+    const h1 = (lastRandomHue + 55 + Math.floor(Math.random() * 250)) % 360;
+    lastRandomHue = h1;
+    const h2 = (h1 + 38 + Math.floor(Math.random() * 42)) % 360;
+    const h3 = (h1 + 300 + Math.floor(Math.random() * 38)) % 360;
+    persistAmbientPalette({
+      c1: hslToHex(h1, 84, 58),
+      c2: hslToHex(h2, 86, 54),
+      c3: hslToHex(h3, 78, 60),
+    });
+  }
+
+  function updateManualAmbientColor(slot: "c1" | "c2" | "c3", value: string) {
+    persistAmbientPalette({
+      ...ambientPalette,
+      [slot]: value,
+    });
+  }
+
+  function resetAmbientPalette() {
+    lastRandomHue = 215;
+    persistAmbientPalette({ ...DEFAULT_AMBIENT_PALETTE });
+  }
   let pendingOverwrite = $state<{
     projectId: string;
     projectName: string;
@@ -357,6 +473,9 @@
   }
 
   function toggleMachineFilter(machineId: string) {
+    if (projectsOverview && machineId === projectsOverview.current_machine_id && onlyRemoteFilter) {
+      onlyRemoteFilter = false;
+    }
     if (selectedMachineIds.includes(machineId)) {
       selectedMachineIds = selectedMachineIds.filter((id) => id !== machineId);
     } else {
@@ -364,8 +483,44 @@
     }
   }
 
+  function toggleOnlyRemoteFilter() {
+    onlyRemoteFilter = !onlyRemoteFilter;
+    if (onlyRemoteFilter) {
+      groupByMachine = false;
+      if (projectsOverview) {
+        selectedMachineIds = selectedMachineIds.filter(
+          (id) => id !== projectsOverview!.current_machine_id
+        );
+      }
+    }
+  }
+
   function clearMachineFilters() {
     selectedMachineIds = [];
+    onlyRemoteFilter = false;
+  }
+
+  function formatLastSeen(machine: MachineRecord, isCurrent: boolean): string {
+    if (isCurrent) return "Activo ahora";
+    const rel = formatRelativeTime(machine.last_seen_at);
+    return `Visto ${rel.charAt(0).toLowerCase()}${rel.slice(1)}`;
+  }
+
+  async function archiveOldMachine(machine: MachineRecord) {
+    archivingMachineId = machine.machine_id;
+    try {
+      projectsOverview = await api.archiveMachine(machine.machine_id);
+      selectedMachineIds = selectedMachineIds.filter((id) => id !== machine.machine_id);
+      archivingConfirmId = null;
+      showToast(
+        "info",
+        `Equipo '${machine.machine_name}' retirado. Sus proyectos en la nube siguen intactos.`
+      );
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      archivingMachineId = null;
+    }
   }
 
   function machinesHavingProject(projectId: string): MachineRecord[] {
@@ -395,6 +550,7 @@
   }
 
   function filteredLocalProjects(): DiscoveredProject[] {
+    if (onlyRemoteFilter) return [];
     return sortedLocalProjects().filter((p) => projectMatchesMachineFilter(p.project_id));
   }
 
@@ -480,6 +636,10 @@
       return unique.size;
     }
     return filteredLocalProjects().length + filteredRemoteOnlyBundles().length;
+  }
+
+  function hasActiveProjectFilter(): boolean {
+    return activeSelectedMachineIds().length > 0 || onlyRemoteFilter;
   }
 
   function selectedMachinesLabel(): string {
@@ -1017,9 +1177,26 @@
   });
 </script>
 
-<div class="ambient-canvas" aria-hidden="true">
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === "Escape" && colorPopoverOpen) {
+      colorPopoverOpen = false;
+    }
+  }}
+  onclick={() => {
+    if (colorPopoverOpen) colorPopoverOpen = false;
+  }}
+/>
+
+<div
+  class="ambient-canvas"
+  aria-hidden="true"
+  style="--grad-c1: {ambientPalette.c1}; --grad-c2: {ambientPalette.c2}; --grad-c3: {ambientPalette.c3};"
+>
+  <div class="ambient-wash"></div>
   <div class="ambient-orb ambient-orb-1"></div>
   <div class="ambient-orb ambient-orb-2"></div>
+  <div class="ambient-orb ambient-orb-3"></div>
 </div>
 
 {#if snapshot && showOnboarding}
@@ -1188,7 +1365,7 @@
         </div>
       </div>
 
-      <!-- Settings gear clearly separated at the bottom corner -->
+      <!-- Settings gear & minimal bordered ambient-color circle at the bottom corner -->
       <div class="profile-footer">
         <button
           class="icon-btn"
@@ -1210,6 +1387,94 @@
             />
           </svg>
         </button>
+
+        <div class="color-picker-anchor" role="presentation" onclick={(e) => e.stopPropagation()}>
+          <button
+            class="color-dot-btn"
+            class:open={colorPopoverOpen}
+            style="background: linear-gradient(135deg, {ambientPalette.c1}, {ambientPalette.c2}, {ambientPalette.c3})"
+            title="Colores del fondo (clic para elegir · clic derecho para aleatorio)"
+            aria-label="Cambiar colores del fondo"
+            aria-expanded={colorPopoverOpen}
+            onclick={() => (colorPopoverOpen = !colorPopoverOpen)}
+            oncontextmenu={(e) => {
+              e.preventDefault();
+              randomizeAmbientPalette();
+            }}
+          ></button>
+
+          {#if colorPopoverOpen}
+            <div class="color-popover" role="dialog" aria-label="Colores del fondo">
+              <div class="color-popover-head">
+                <span class="color-popover-title">Fondo</span>
+                <div class="color-popover-head-actions">
+                  <button
+                    class="color-random-dot"
+                    style="background: linear-gradient(135deg, {ambientPalette.c1}, {ambientPalette.c2}, {ambientPalette.c3})"
+                    title="Cambiar colores aleatoriamente"
+                    aria-label="Colores aleatorios"
+                    onclick={randomizeAmbientPalette}
+                  ></button>
+                  <button
+                    class="color-reset-btn"
+                    title="Restablecer azul por defecto"
+                    aria-label="Restablecer colores"
+                    onclick={resetAmbientPalette}
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 12a9 9 0 109-9 9.75 9.75 0 00-6.74 2.74L3 8" />
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M3 3v5h5" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="color-presets-row">
+                {#each AMBIENT_PRESETS as preset (preset.name)}
+                  {@const isActivePreset =
+                    ambientPalette.c1.toLowerCase() === preset.palette.c1 &&
+                    ambientPalette.c2.toLowerCase() === preset.palette.c2 &&
+                    ambientPalette.c3.toLowerCase() === preset.palette.c3}
+                  <button
+                    class="color-preset-dot"
+                    class:active={isActivePreset}
+                    style="background: linear-gradient(135deg, {preset.palette.c1}, {preset.palette.c2}, {preset.palette.c3})"
+                    title={preset.name}
+                    aria-label={preset.name}
+                    onclick={() => persistAmbientPalette({ ...preset.palette })}
+                  ></button>
+                {/each}
+              </div>
+
+              <div class="color-manual-row">
+                <label class="color-swatch-input" title="Color principal">
+                  <span class="color-swatch-circle" style="background: {ambientPalette.c1}"></span>
+                  <input
+                    type="color"
+                    value={ambientPalette.c1}
+                    oninput={(e) => updateManualAmbientColor("c1", e.currentTarget.value)}
+                  />
+                </label>
+                <label class="color-swatch-input" title="Color secundario">
+                  <span class="color-swatch-circle" style="background: {ambientPalette.c2}"></span>
+                  <input
+                    type="color"
+                    value={ambientPalette.c2}
+                    oninput={(e) => updateManualAmbientColor("c2", e.currentTarget.value)}
+                  />
+                </label>
+                <label class="color-swatch-input" title="Color de acento">
+                  <span class="color-swatch-circle" style="background: {ambientPalette.c3}"></span>
+                  <input
+                    type="color"
+                    value={ambientPalette.c3}
+                    oninput={(e) => updateManualAmbientColor("c3", e.currentTarget.value)}
+                  />
+                </label>
+              </div>
+            </div>
+          {/if}
+        </div>
       </div>
     </aside>
 
@@ -1589,7 +1854,7 @@
               Proyectos
               {#if projectsOverview}
                 <span class="projects-count">
-                  {#if activeSelectedMachineIds().length > 0 && !groupByMachine}
+                  {#if hasActiveProjectFilter() && !groupByMachine}
                     {visibleProjectsCount()} / {totalUniqueProjectsCount()}
                   {:else}
                     {totalUniqueProjectsCount()}
@@ -1651,9 +1916,7 @@
                   class="machine-pill"
                   class:active={isSelected}
                   aria-pressed={isSelected}
-                  title={isCurrent
-                    ? `${machine.machine_name} (Este equipo · ${osLabel(machine.os)})`
-                    : `${machine.machine_name} (${osLabel(machine.os)})`}
+                  title={`${machine.machine_name} · ${osLabel(machine.os)} · ${formatLastSeen(machine, isCurrent)}`}
                   onclick={() => toggleMachineFilter(machine.machine_id)}
                 >
                   <span class="machine-pill-dot" class:current={isCurrent}></span>
@@ -1662,10 +1925,27 @@
                 </button>
               {/each}
 
-              {#if activeSelectedMachineIds().length > 0}
+              {#if knownMachines().length > 1 || remoteOnlyBundles().length > 0}
+                <button
+                  class="machine-pill remote-only-pill"
+                  class:active={onlyRemoteFilter}
+                  aria-pressed={onlyRemoteFilter}
+                  title="Ver únicamente los proyectos que aún no has descargado en este equipo"
+                  onclick={toggleOnlyRemoteFilter}
+                >
+                  <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 13" />
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v8m0 0l-3-3m3 3l3-3" />
+                  </svg>
+                  <span class="machine-pill-name">Solo en otros</span>
+                  <span class="machine-pill-count">{remoteOnlyBundles().length}</span>
+                </button>
+              {/if}
+
+              {#if hasActiveProjectFilter()}
                 <button
                   class="machine-clear-btn"
-                  title="Quitar filtros de equipo"
+                  title="Quitar filtros"
                   aria-label="Quitar filtros"
                   onclick={clearMachineFilters}
                 >
@@ -1688,7 +1968,10 @@
                 aria-pressed={groupByMachine}
                 title={groupByMachine ? "Vista unificada" : "Dividir por equipos"}
                 aria-label={groupByMachine ? "Vista unificada" : "Dividir por equipos"}
-                onclick={() => (groupByMachine = !groupByMachine)}
+                onclick={() => {
+                  groupByMachine = !groupByMachine;
+                  if (groupByMachine) onlyRemoteFilter = false;
+                }}
               >
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
                   <rect x="3" y="4" width="18" height="6.5" rx="2" />
@@ -1802,7 +2085,9 @@
                       <path stroke-linecap="round" d="M8 20h8M12 16v4" />
                     </svg>
                     <span>{section.machine.machine_name}</span>
-                    <span class="machine-section-os">{osLabel(section.machine.os)}</span>
+                    <span class="machine-section-os">
+                      {osLabel(section.machine.os)} · {formatLastSeen(section.machine, section.isCurrent)}
+                    </span>
                     {#if section.isCurrent}
                       <span class="detail-chip">Este equipo</span>
                     {/if}
@@ -1829,12 +2114,19 @@
             {/each}
           </div>
         {:else if filteredLocalProjects().length === 0 && filteredRemoteOnlyBundles().length === 0}
-          <!-- Empty intersection state when multi-machine filter yields no shared projects -->
+          <!-- Empty filter state -->
           <div class="empty-state">
-            <h3>Sin proyectos en común</h3>
-            <p class="muted" style="max-width: 340px; margin: 0 auto 14px">
-              Ningún proyecto está presente simultáneamente en todos los equipos seleccionados.
-            </p>
+            {#if onlyRemoteFilter}
+              <h3>Ya tienes todos los proyectos</h3>
+              <p class="muted" style="max-width: 340px; margin: 0 auto 14px">
+                No quedan proyectos pendientes de descargar desde tus otros ordenadores.
+              </p>
+            {:else}
+              <h3>Sin proyectos en común</h3>
+              <p class="muted" style="max-width: 340px; margin: 0 auto 14px">
+                Ningún proyecto está presente simultáneamente en todos los equipos seleccionados.
+              </p>
+            {/if}
             <button class="btn btn-sm" onclick={clearMachineFilters}>
               Mostrar todos los proyectos
             </button>
@@ -1986,6 +2278,74 @@
               </div>
             {/if}
           </div>
+
+          {#if knownMachines().length > 0}
+            <div class="setting-group">
+              <div class="setting-group-head">
+                <div class="setting-title">Equipos conectados</div>
+                <div class="setting-desc">
+                  Retira equipos antiguos de los filtros sin borrar tus proyectos en la nube.
+                </div>
+              </div>
+              <div class="machines-settings-list">
+                {#each knownMachines() as m (m.machine_id)}
+                  {@const isCurrent = m.machine_id === projectsOverview?.current_machine_id}
+                  <div class="machine-setting-item">
+                    <div class="machine-setting-info">
+                      <div class="machine-setting-name">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true">
+                          <rect x="3" y="4" width="18" height="12" rx="2.5" />
+                          <path stroke-linecap="round" d="M8 20h8M12 16v4" />
+                        </svg>
+                        <span>{m.machine_name}</span>
+                        {#if isCurrent}
+                          <span class="detail-chip">Este equipo</span>
+                        {/if}
+                      </div>
+                      <div class="machine-setting-meta">
+                        {osLabel(m.os)} · {formatLastSeen(m, isCurrent)} · {m.project_ids.length} proyecto(s)
+                      </div>
+                    </div>
+
+                    {#if !isCurrent}
+                      {#if archivingConfirmId === m.machine_id}
+                        <div class="machine-archive-confirm">
+                          <button
+                            class="btn btn-danger btn-sm"
+                            disabled={archivingMachineId === m.machine_id}
+                            onclick={() => archiveOldMachine(m)}
+                          >
+                            Retirar
+                          </button>
+                          <button
+                            class="action-icon-btn"
+                            title="Cancelar"
+                            aria-label="Cancelar"
+                            onclick={() => (archivingConfirmId = null)}
+                          >
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                              <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M18 6L6 18" />
+                            </svg>
+                          </button>
+                        </div>
+                      {:else}
+                        <button
+                          class="setting-icon-btn danger"
+                          title="Retirar equipo antiguo (no borra tus proyectos en la nube)"
+                          aria-label={`Retirar ${m.machine_name}`}
+                          onclick={() => (archivingConfirmId = m.machine_id)}
+                        >
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M3 6h18M8 6V4a1 1 0 011-1h6a1 1 0 011 1v2m-1 0v13a2 2 0 01-2 2H9a2 2 0 01-2-2V6h10z" />
+                          </svg>
+                        </button>
+                      {/if}
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
 
           <div class="setting-row">
             <div>

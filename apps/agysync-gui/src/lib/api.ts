@@ -470,6 +470,8 @@ export const api = {
     invoke<OnboardingIntegrationResult>("onboarding_activate_integration"),
   setPermanentMachineName: (machineName: string) =>
     invoke<string>("set_permanent_machine_name", { machineName }),
+  archiveMachine: (machineId: string) =>
+    invoke<ProjectsOverview>("archive_machine", { machineId }),
   completeOnboarding: (defaultProjectsDir: string, machineName: string | null) =>
     invoke<DashboardSnapshot>("complete_onboarding", {
       defaultProjectsDir,
