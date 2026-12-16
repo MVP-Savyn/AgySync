@@ -29,6 +29,34 @@ pub fn append_log(paths: &AppPaths, level: &str, message: &str) {
     }
 }
 
+/// Append a timestamped line to `~/.agysync/sync.log` AND mirror it to `stderr`.
+/// Safe for GUI/CLI diagnostic paths (never touches `stdout`, keeping hook protojson intact).
+pub fn append_log_stderr(paths: &AppPaths, level: &str, message: &str) {
+    append_log(paths, level, message);
+    eprintln!("[AgySync][{level}] {message}");
+}
+
+/// Append a diagnostic log line using `AppPaths::detect()` and mirror it to `stderr`.
+pub fn log_diagnostic(level: &str, message: &str) {
+    if let Ok(paths) = AppPaths::detect() {
+        append_log(&paths, level, message);
+    }
+    eprintln!("[AgySync][{level}] {message}");
+}
+
+/// Read up to the last `max_lines` entries from `~/.agysync/sync.log`.
+pub fn read_log_tail(paths: &AppPaths, max_lines: usize) -> Vec<String> {
+    let Ok(content) = fs::read_to_string(&paths.log_file) else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    if lines.len() <= max_lines {
+        lines
+    } else {
+        lines[lines.len() - max_lines..].to_vec()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

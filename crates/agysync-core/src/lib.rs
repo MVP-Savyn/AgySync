@@ -24,6 +24,7 @@ pub use auth::{
     complete_github_setup, resolve_active_token, resolve_active_token_or_recover,
     resolve_github_client_id, DeviceCodeResponse, DevicePollResult, EnsureRepoResult,
     GitHubAuthClient, GitHubUser, KeyringSecretStore, MemorySecretStore, SecretStore,
+    FALLBACK_PUBLIC_GITHUB_CLIENT_ID,
 };
 pub use bundler::{
     archive_project_streaming, decompress_chunks_to_dir, extract_and_link_project,
@@ -38,7 +39,7 @@ pub use exclusions::{vault_gitignore_content, ExclusionDecision, ExclusionEngine
 pub use git_engine::{CommitSummary, GitEngine, PullOutcome, PushOutcome};
 pub use hooks::{are_hooks_installed, install_hooks, uninstall_hooks};
 pub use locking::SyncLock;
-pub use logging::append_log;
+pub use logging::{append_log, append_log_stderr, log_diagnostic, read_log_tail};
 pub use manifest::{load_state, save_state, sha256_bytes, sha256_file};
 pub use models::*;
 pub use path_mapper::PathMapper;

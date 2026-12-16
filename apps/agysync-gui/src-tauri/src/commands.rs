@@ -19,6 +19,7 @@ use agysync_core::config::{
 use agysync_core::doctor::run_doctor;
 use agysync_core::git_engine::{CommitSummary, GitEngine};
 use agysync_core::hooks::{are_hooks_installed, install_hooks, uninstall_hooks};
+use agysync_core::logging::log_diagnostic;
 use agysync_core::manifest::{load_state, manifest_entry_from_bytes, save_state};
 use agysync_core::models::{
     BundleProviderKind, BundleRecord, DiscoveredProject, DoctorReport, MachineRecord, OsKind,
@@ -1311,6 +1312,10 @@ pub fn start_onboarding_github_login(
 
     // 1. If the build has an embedded GitHub OAuth App Client ID:
     if let Ok(client_id) = resolve_github_client_id(&cfg.auth) {
+        log_diagnostic(
+            "INFO",
+            &format!("Onboarding auth: using configured GitHub client_id (force_fresh={force_fresh})"),
+        );
         if supports_automatic_browser_oauth(&cfg.auth) {
             let port = resolve_oauth_callback_port();
             let server = LoopbackOAuthServer::bind(port).map_err(err_str)?;
@@ -1362,7 +1367,11 @@ pub fn start_onboarding_github_login(
         }
 
         // Clean fallback when only Client ID is embedded (no secret/proxy): Device Flow
-        let resp = client.start_device_flow(&client_id).map_err(err_str)?;
+        let resp = client.start_device_flow(&client_id).map_err(|e| {
+            let msg = err_str(e);
+            log_diagnostic("ERROR", &format!("Device flow start failed (configured client_id): {msg}"));
+            msg
+        })?;
         return Ok(OnboardingAuthStart::DeviceFlow {
             authorize_url: resp.verification_uri,
             user_code: resp.user_code,
@@ -1373,7 +1382,11 @@ pub fn start_onboarding_github_login(
 
     // 2. Zero-config login via system GitHub authenticators (GitHub CLI / Git Credential Manager)
     //    when available on this OS (standard on Windows/macOS).
-    if has_system_github_helper(force_fresh) {
+    if has_system_github_helper(&client, force_fresh) {
+        log_diagnostic(
+            "INFO",
+            &format!("Onboarding auth: using SystemBrowserHelper (force_fresh={force_fresh})"),
+        );
         let cancel = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = oauth_cancel_slot().lock() {
             *guard = Some(Arc::clone(&cancel));
@@ -1391,9 +1404,24 @@ pub fn start_onboarding_github_login(
 
     // 3. Cross-platform fallback (e.g. Linux/CachyOS where `git` does not bundle GCM):
     //    GitHub Device Flow opens the browser directly with zero external dependencies.
+    log_diagnostic(
+        "INFO",
+        "Onboarding auth: no system helper detected; starting GitHub Device Flow fallback",
+    );
     let resp = client
         .start_device_flow(FALLBACK_PUBLIC_GITHUB_CLIENT_ID)
-        .map_err(err_str)?;
+        .map_err(|e| {
+            let msg = err_str(e);
+            log_diagnostic("ERROR", &format!("Fallback Device Flow start failed: {msg}"));
+            msg
+        })?;
+    log_diagnostic(
+        "INFO",
+        &format!(
+            "Device Flow started cleanly (verification_uri={}, interval={}s)",
+            resp.verification_uri, resp.interval
+        ),
+    );
     Ok(OnboardingAuthStart::DeviceFlow {
         authorize_url: resp.verification_uri,
         user_code: resp.user_code,
@@ -1402,13 +1430,33 @@ pub fn start_onboarding_github_login(
     })
 }
 
-fn has_system_github_helper(force_fresh: bool) -> bool {
-    if !force_fresh && try_gh_cli_token().is_some() {
-        return true;
+fn has_system_github_helper(client: &GitHubAuthClient, force_fresh: bool) -> bool {
+    if !force_fresh {
+        if let Some(tok) = try_gh_cli_token() {
+            if client.get_authenticated_user(&tok).is_ok() {
+                log_diagnostic("INFO", "Detected valid active `gh auth token` session");
+                return true;
+            }
+            log_diagnostic("WARN", "Ignoring `gh auth token`: GitHub API validation failed");
+        }
     }
-    has_git_credential_manager()
+    #[cfg(not(target_os = "linux"))]
+    {
+        let gcm = has_git_credential_manager();
+        log_diagnostic("INFO", &format!("git credential-manager available: {gcm}"));
+        gcm
+    }
+    #[cfg(target_os = "linux")]
+    {
+        log_diagnostic(
+            "INFO",
+            "Skipping `git-credential-manager` check on Linux; using direct Device Flow browser auth",
+        );
+        false
+    }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn has_git_credential_manager() -> bool {
     let mut cmd = Command::new("git");
     cmd.args(["credential-manager", "--version"])
@@ -1490,7 +1538,12 @@ fn persist_verified_token(client: &GitHubAuthClient, token: &str) -> Result<Stri
     let paths = AppPaths::detect().map_err(err_str)?;
     let mut cfg = load_config(&paths).map_err(err_str)?;
     let store = KeyringSecretStore::default();
-    let user = store_authorized_user(&paths, &mut cfg, client, &store, token).map_err(err_str)?;
+    let user = store_authorized_user(&paths, &mut cfg, client, &store, token).map_err(|e| {
+        let msg = err_str(e);
+        log_diagnostic("ERROR", &format!("Failed to persist verified GitHub token: {msg}"));
+        msg
+    })?;
+    log_diagnostic("INFO", &format!("GitHub account authorized and stored: @{}", user.login));
     Ok(user.login)
 }
 
@@ -1589,6 +1642,15 @@ fn try_git_credential_manager_token(
 
     let output = child.wait_with_output().map_err(|e| (false, e.to_string()))?;
     if !output.status.success() {
+        let stderr_txt = String::from_utf8_lossy(&output.stderr);
+        log_diagnostic(
+            "WARN",
+            &format!(
+                "git credential-manager get failed (status={:?}): {}",
+                output.status.code(),
+                stderr_txt.trim()
+            ),
+        );
         return Ok(None);
     }
 
@@ -1624,12 +1686,27 @@ pub fn poll_onboarding_device_auth(device_code: String) -> Result<OnboardingDevi
 
     match client
         .poll_device_token_once(&client_id, &device_code)
-        .map_err(err_str)?
+        .map_err(|e| {
+            let msg = err_str(e);
+            log_diagnostic("ERROR", &format!("Device Flow poll HTTP error: {msg}"));
+            msg
+        })?
     {
         DevicePollResult::Authorized { access_token, .. } => {
             let store = KeyringSecretStore::default();
             let user = store_authorized_user(&paths, &mut cfg, &client, &store, &access_token)
-                .map_err(err_str)?;
+                .map_err(|e| {
+                    let msg = err_str(e);
+                    log_diagnostic(
+                        "ERROR",
+                        &format!("Device Flow authorized but failed saving token/user: {msg}"),
+                    );
+                    msg
+                })?;
+            log_diagnostic(
+                "INFO",
+                &format!("Device Flow login completed cleanly as @{}", user.login),
+            );
             Ok(OnboardingDevicePoll {
                 status: "authorized".to_string(),
                 username: Some(user.login),

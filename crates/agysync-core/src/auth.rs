@@ -1,14 +1,17 @@
-use crate::config::{save_config, AppPaths};
+use crate::config::{atomic_write_str, save_config, AppPaths};
 use crate::error::{AgySyncError, Result};
 use crate::git_engine::GitEngine;
+use crate::logging::log_diagnostic;
 use crate::models::{AuthConfig, SyncConfig};
 use reqwest::blocking::Client;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -40,18 +43,29 @@ pub trait SecretStore: Send + Sync {
     fn delete_token(&self) -> Result<()>;
 }
 
-/// Native OS credential vault (Windows Credential Manager, macOS Keychain, Linux Secret Service).
+/// Native OS credential vault (Windows Credential Manager, macOS Keychain, Linux Secret Service)
+/// with an optional `0o600` local fallback file on Linux when no D-Bus Secret Service daemon
+/// (such as gnome-keyring or KWallet) is active (e.g. Hyprland/Sway/WSL Arch).
 #[derive(Debug, Clone)]
 pub struct KeyringSecretStore {
     service: String,
     account: String,
+    fallback_file: Option<PathBuf>,
 }
 
 impl Default for KeyringSecretStore {
     fn default() -> Self {
+        #[cfg(target_os = "linux")]
+        let fallback_file = AppPaths::detect()
+            .ok()
+            .map(|p| p.agysync_dir.join(".github_token"));
+        #[cfg(not(target_os = "linux"))]
+        let fallback_file = None;
+
         Self {
             service: KEYRING_SERVICE.to_string(),
             account: KEYRING_ACCOUNT.to_string(),
+            fallback_file,
         }
     }
 }
@@ -61,6 +75,20 @@ impl KeyringSecretStore {
         Self {
             service: service.into(),
             account: account.into(),
+            fallback_file: None,
+        }
+    }
+
+    /// Create a store with an explicit local fallback path (primarily for isolated tests).
+    pub fn with_fallback_file(
+        service: impl Into<String>,
+        account: impl Into<String>,
+        fallback_file: PathBuf,
+    ) -> Self {
+        Self {
+            service: service.into(),
+            account: account.into(),
+            fallback_file: Some(fallback_file),
         }
     }
 
@@ -68,35 +96,106 @@ impl KeyringSecretStore {
         keyring::Entry::new(&self.service, &self.account)
             .map_err(|e| AgySyncError::Auth(format!("Failed to access OS keyring entry: {e}")))
     }
+
+    fn read_fallback(&self) -> Option<String> {
+        let path = self.fallback_file.as_ref()?;
+        let content = fs::read_to_string(path).ok()?;
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    fn write_fallback(path: &Path, token: &str) -> Result<()> {
+        atomic_write_str(path, token.trim())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    fn remove_fallback(&self) {
+        if let Some(path) = &self.fallback_file {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 impl SecretStore for KeyringSecretStore {
     fn get_token(&self) -> Result<Option<String>> {
-        let entry = self.entry()?;
-        match entry.get_password() {
+        match self.entry().and_then(|e| {
+            e.get_password().map_err(|err| match err {
+                keyring::Error::NoEntry => AgySyncError::Auth("__no_entry__".to_string()),
+                other => AgySyncError::Auth(format!("Failed to read token from OS keyring: {other}")),
+            })
+        }) {
             Ok(secret) if !secret.trim().is_empty() => Ok(Some(secret)),
-            Ok(_) => Ok(None),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(AgySyncError::Auth(format!(
-                "Failed to read token from OS keyring: {e}"
-            ))),
+            Ok(_) => Ok(self.read_fallback()),
+            Err(AgySyncError::Auth(msg)) if msg == "__no_entry__" => Ok(self.read_fallback()),
+            Err(err) => {
+                if let Some(tok) = self.read_fallback() {
+                    return Ok(Some(tok));
+                }
+                if self.fallback_file.is_some() {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
         }
     }
 
     fn set_token(&self, token: &str) -> Result<()> {
-        let entry = self.entry()?;
-        entry.set_password(token).map_err(|e| {
-            AgySyncError::Auth(format!("Failed to save token in OS keyring: {e}"))
-        })
+        let keyring_res = self.entry().and_then(|entry| {
+            entry.set_password(token).map_err(|e| {
+                AgySyncError::Auth(format!("Failed to save token in OS keyring: {e}"))
+            })
+        });
+
+        match keyring_res {
+            Ok(()) => {
+                self.remove_fallback();
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(path) = &self.fallback_file {
+                    log_diagnostic(
+                        "WARN",
+                        &format!(
+                            "OS keyring unavailable ({err}); storing GitHub token with 0600 permissions at {}",
+                            path.display()
+                        ),
+                    );
+                    Self::write_fallback(path, token)
+                } else {
+                    Err(err)
+                }
+            }
+        }
     }
 
     fn delete_token(&self) -> Result<()> {
+        self.remove_fallback();
         let entry = self.entry()?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(AgySyncError::Auth(format!(
-                "Failed to delete token from OS keyring: {e}"
-            ))),
+            Err(e) => {
+                if self.fallback_file.is_some() {
+                    log_diagnostic(
+                        "WARN",
+                        &format!("Ignoring unavailable OS keyring during token cleanup: {e}"),
+                    );
+                    Ok(())
+                } else {
+                    Err(AgySyncError::Auth(format!(
+                        "Failed to delete token from OS keyring: {e}"
+                    )))
+                }
+            }
         }
     }
 }
@@ -1444,5 +1543,34 @@ mod tests {
         assert!(!res.created);
         assert!(res.private);
         assert!(patched.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn keyring_fallback_file_writes_reads_and_cleans_up_atomically() {
+        let dir = TempDir::new().unwrap();
+        let fallback = dir.path().join(".agysync").join(".github_token");
+        let store = KeyringSecretStore::with_fallback_file(
+            "agysync-test-nonexistent",
+            "test-user",
+            fallback.clone(),
+        );
+        assert_eq!(store.read_fallback(), None);
+
+        KeyringSecretStore::write_fallback(&fallback, "gho_fallback_secret\n").unwrap();
+        assert_eq!(
+            store.read_fallback().as_deref(),
+            Some("gho_fallback_secret")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&fallback).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        store.remove_fallback();
+        assert!(!fallback.exists());
+        assert_eq!(store.read_fallback(), None);
     }
 }

@@ -180,19 +180,33 @@ jobs:
           path: release-assets/*
 
   publish-release:
-    name: Publish GitHub Release
+    name: Publish Windows & Linux Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-linux, build-macos]
+    needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Publish multi-OS release assets
+      - name: Publish Windows & Linux release assets
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
             artifacts/windows-assets/*
             artifacts/linux-assets/*
-            artifacts/macos-assets/*
+
+  publish-macos-asset:
+    name: Attach macOS Universal Asset
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [publish-release, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-assets
+          path: artifacts/macos-assets
+      - name: Attach macOS asset to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/macos-assets/*

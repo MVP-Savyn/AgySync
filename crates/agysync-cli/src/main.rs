@@ -1,13 +1,13 @@
 use agysync_core::auth::{
     complete_github_setup, resolve_active_token_or_recover, resolve_github_client_id,
-    GitHubAuthClient, KeyringSecretStore, SecretStore,
+    GitHubAuthClient, KeyringSecretStore, SecretStore, FALLBACK_PUBLIC_GITHUB_CLIENT_ID,
 };
 use agysync_core::bundler::{extract_and_link_project, ExtractOptions, ExtractOutcome};
 use agysync_core::config::{load_config, AppPaths};
 use agysync_core::doctor::run_doctor;
 use agysync_core::git_engine::GitEngine;
 use agysync_core::hooks::{are_hooks_installed, install_hooks, uninstall_hooks};
-use agysync_core::logging::append_log;
+use agysync_core::logging::{append_log, read_log_tail};
 use agysync_core::manifest::load_state;
 use agysync_core::models::{BundleProviderKind, BundleRecord, OsKind};
 use agysync_core::projects::{discover_projects, ProjectDiscoveryOptions};
@@ -157,6 +157,11 @@ enum Commands {
     },
     /// Print detected paths and loaded configuration as JSON
     Config,
+    /// Show recent entries from ~/.agysync/sync.log for terminal troubleshooting
+    Logs {
+        #[arg(long, default_value_t = 80)]
+        lines: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -307,6 +312,7 @@ fn main() -> ExitCode {
         Commands::UninstallCleanup => handle_uninstall_cleanup(),
         Commands::Doctor { json } => handle_doctor(json),
         Commands::Config => handle_config(),
+        Commands::Logs { lines } => handle_logs(lines),
     }
 }
 
@@ -1151,7 +1157,8 @@ fn handle_login(
             }
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         } else {
-            let client_id = resolve_github_client_id(&cfg.auth)?;
+            let client_id = resolve_github_client_id(&cfg.auth)
+                .unwrap_or_else(|_| FALLBACK_PUBLIC_GITHUB_CLIENT_ID.to_string());
             let device = client.start_device_flow(&client_id)?;
             println!("Open this URL in your browser: {}", device.verification_uri);
             println!("Enter one-time code:           {}", device.user_code);
@@ -1427,6 +1434,27 @@ fn handle_config() -> ExitCode {
                 "config": cfg,
             });
             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn handle_logs(max_lines: usize) -> ExitCode {
+    match AppPaths::detect() {
+        Ok(paths) => {
+            println!("Log file: {}", paths.log_file.display());
+            let lines = read_log_tail(&paths, max_lines);
+            if lines.is_empty() {
+                println!("(no log entries yet)");
+            } else {
+                for line in lines {
+                    println!("{line}");
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
