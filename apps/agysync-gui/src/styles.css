@@ -756,16 +756,140 @@ body {
 }
 
 /* ============================================================================
+   Living Ambient Blue Gradient Backdrop (Slow GPU-Composited Drift)
+   ============================================================================ */
+
+.ambient-canvas {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: radial-gradient(
+      115% 85% at 18% 12%,
+      rgba(30, 64, 175, 0.24) 0%,
+      rgba(15, 23, 42, 0) 62%
+    ),
+    radial-gradient(
+      95% 85% at 86% 88%,
+      rgba(14, 165, 233, 0.14) 0%,
+      rgba(11, 15, 25, 0) 60%
+    ),
+    var(--bg);
+}
+
+.ambient-orb {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(88px);
+  will-change: transform;
+}
+
+.ambient-orb-1 {
+  width: 560px;
+  height: 560px;
+  top: -190px;
+  left: -140px;
+  background: radial-gradient(
+    circle,
+    rgba(59, 130, 246, 0.28) 0%,
+    rgba(37, 99, 235, 0.14) 45%,
+    transparent 72%
+  );
+  animation: agyAuroraDriftA 22s ease-in-out infinite alternate;
+}
+
+.ambient-orb-2 {
+  width: 520px;
+  height: 520px;
+  bottom: -210px;
+  right: -130px;
+  background: radial-gradient(
+    circle,
+    rgba(56, 189, 248, 0.2) 0%,
+    rgba(29, 78, 216, 0.14) 48%,
+    transparent 74%
+  );
+  animation: agyAuroraDriftB 28s ease-in-out infinite alternate;
+}
+
+@keyframes agyAuroraDriftA {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(140px, 95px, 0) scale(1.12);
+  }
+  100% {
+    transform: translate3d(60px, 165px, 0) scale(0.96);
+  }
+}
+
+@keyframes agyAuroraDriftB {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-150px, -85px, 0) scale(1.14);
+  }
+  100% {
+    transform: translate3d(-70px, -160px, 0) scale(0.95);
+  }
+}
+
+@media (prefers-color-scheme: light) {
+  .ambient-canvas {
+    background: radial-gradient(
+        115% 85% at 18% 12%,
+        rgba(59, 130, 246, 0.13) 0%,
+        rgba(247, 249, 252, 0) 62%
+      ),
+      radial-gradient(
+        95% 85% at 86% 88%,
+        rgba(14, 165, 233, 0.1) 0%,
+        rgba(247, 249, 252, 0) 60%
+      ),
+      var(--bg);
+  }
+
+  .ambient-orb-1 {
+    background: radial-gradient(
+      circle,
+      rgba(59, 130, 246, 0.2) 0%,
+      rgba(96, 165, 250, 0.1) 46%,
+      transparent 72%
+    );
+  }
+
+  .ambient-orb-2 {
+    background: radial-gradient(
+      circle,
+      rgba(14, 165, 233, 0.16) 0%,
+      rgba(37, 99, 235, 0.08) 48%,
+      transparent 74%
+    );
+  }
+}
+
+/* ============================================================================
    Minimalist Main Screen — Left Profile Orbit + Right Borderless Project List
    ============================================================================ */
 
 .app-shell {
+  position: relative;
+  z-index: 1;
   min-height: 100vh;
   height: 100vh;
   display: grid;
   grid-template-columns: 276px 1fr;
-  background: var(--bg);
-  animation: agyFadeIn 260ms ease-out;
+  background: transparent;
+  overflow: hidden;
+}
+
+.onboarding-shell {
+  position: relative;
+  z-index: 1;
+  background: transparent;
 }
 
 .profile-pane {
@@ -775,7 +899,59 @@ body {
   align-items: center;
   padding: 28px 24px 22px;
   border-right: 1px solid var(--border-subtle);
+  background: rgba(11, 15, 25, 0.28);
   text-align: center;
+  transform: translate3d(0, 0, 0);
+  transition:
+    transform 720ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 520ms ease-out,
+    background-color 520ms ease-out;
+  will-change: transform;
+}
+
+@media (prefers-color-scheme: light) {
+  .profile-pane {
+    background: rgba(255, 255, 255, 0.42);
+  }
+}
+
+/* Initial centered avatar intro state */
+.profile-pane.intro-centered {
+  transform: translate3d(calc(50vw - 138px), 0, 0);
+  border-right-color: transparent;
+  background: transparent;
+}
+
+.profile-pane .profile-brand,
+.profile-pane .profile-center {
+  animation: agyIntroPop 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.profile-pane.intro-centered .status-pills,
+.profile-pane.intro-centered .sync-controls,
+.profile-pane.intro-centered .profile-footer {
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+}
+
+.profile-pane .status-pills,
+.profile-pane .sync-controls,
+.profile-pane .profile-footer {
+  transition:
+    opacity 420ms ease-out 240ms,
+    transform 460ms cubic-bezier(0.22, 1, 0.36, 1) 240ms;
+}
+
+@keyframes agyIntroPop {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 
 .profile-brand {
@@ -784,28 +960,52 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 6px;
   padding-top: 2px;
   user-select: none;
 }
 
 .profile-brand-title {
   margin: 0;
-  font-size: 25px;
-  font-weight: 750;
-  letter-spacing: -0.025em;
-  line-height: 1.1;
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -0.04em;
+  line-height: 1.05;
+  display: inline-flex;
+  align-items: baseline;
+  filter: drop-shadow(0 4px 18px rgba(59, 130, 246, 0.28));
+}
+
+.brand-agy {
   color: var(--text-strong);
 }
 
+.brand-sync {
+  background: linear-gradient(135deg, #60a5fa 0%, #3b82f6 52%, #38bdf8 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+@media (prefers-color-scheme: light) {
+  .brand-sync {
+    background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 55%, #0284c7 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+}
+
 .profile-brand-os {
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--muted);
-  letter-spacing: 0.03em;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   padding: 2px 10px;
   border-radius: 999px;
-  background: var(--surface-2);
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid var(--border-subtle);
 }
 
 .profile-center {
@@ -1156,6 +1356,18 @@ body {
   height: 100vh;
   overflow-y: auto;
   padding: 28px 34px 32px;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  transition:
+    opacity 620ms ease-out 130ms,
+    transform 680ms cubic-bezier(0.22, 1, 0.36, 1) 130ms;
+  will-change: transform, opacity;
+}
+
+.projects-pane.intro-hidden {
+  opacity: 0;
+  transform: translate3d(44px, 0, 0);
+  pointer-events: none;
 }
 
 .projects-header {
@@ -1188,19 +1400,23 @@ body {
 
 .projects-title {
   margin: 0;
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-size: 21px;
+  font-weight: 750;
+  letter-spacing: -0.03em;
   color: var(--text-strong);
   display: inline-flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  gap: 9px;
 }
 
 .projects-count {
-  font-size: 13px;
+  font-size: 12px;
   color: var(--muted);
-  font-weight: 500;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.12);
+  font-variant-numeric: tabular-nums;
 }
 
 .section-label {
@@ -1229,11 +1445,11 @@ body {
 }
 
 .project-card:hover {
-  background: var(--surface-2);
+  background: rgba(148, 163, 184, 0.08);
 }
 
 .project-card.expanded {
-  background: var(--surface-2);
+  background: rgba(148, 163, 184, 0.1);
   margin: 4px 0;
   border-bottom-color: transparent;
 }
@@ -1523,7 +1739,59 @@ body {
 }
 
 .setting-row:hover {
-  background: var(--surface-2);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.setting-icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(148, 163, 184, 0.09);
+  color: var(--text);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 160ms ease-out,
+    border-color 160ms ease-out,
+    color 160ms ease-out,
+    transform 130ms ease-out;
+}
+
+.setting-icon-btn:hover:not(:disabled) {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+  color: var(--primary);
+  transform: translateY(-1px);
+}
+
+.setting-icon-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.setting-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.setting-icon-btn.danger {
+  color: var(--red-text);
+  background: var(--red-soft);
+  border-color: rgba(239, 68, 68, 0.28);
+}
+
+.setting-icon-btn.danger:hover:not(:disabled) {
+  background: var(--red);
+  border-color: var(--red);
+  color: #ffffff;
+}
+
+.toast-close-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
 }
 
 .setting-row:last-child {

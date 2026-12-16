@@ -360,9 +360,17 @@
   <header class="onboarding-topbar">
     <div>
       {#if (step === 2 && !authWaiting) || (step === 3 && !prepRunning) || (step === 4 && !savingFolder)}
-        <button class="btn btn-ghost btn-sm" onclick={goBack}>← Atrás</button>
+        <button class="icon-btn" title="Paso anterior" aria-label="Atrás" onclick={goBack}>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M15 18l-6-6 6-6" />
+          </svg>
+        </button>
       {:else if step === 1 && onCloseIfExisting}
-        <button class="btn btn-ghost btn-sm" onclick={onCloseIfExisting}>← Volver al panel</button>
+        <button class="icon-btn" title="Volver al panel" aria-label="Volver al panel" onclick={onCloseIfExisting}>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M15 18l-6-6 6-6" />
+          </svg>
+        </button>
       {/if}
     </div>
 

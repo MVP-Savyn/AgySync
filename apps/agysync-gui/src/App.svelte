@@ -27,6 +27,9 @@
   let showOnboarding = $state(false);
   let reopenedOnboarding = $state(false);
   let view = $state<MainView>("projects");
+  let introPhase = $state<"center" | "ready">("center");
+  let introPlayed = false;
+  let introTimer: number | null = null;
 
   let initialSyncing = $state(false);
   let syncingNow = $state(false);
@@ -312,6 +315,32 @@
     });
   }
 
+  function pendingUploadProjects(): DiscoveredProject[] {
+    if (!projectsOverview) return [];
+    return projectsOverview.projects.filter(
+      (p) =>
+        !isProjectFullySynced(p) &&
+        (p.has_local_changes || bundlesForProject(p.project_id).length === 0)
+    );
+  }
+
+  function startIntroChoreography() {
+    if (introPlayed) return;
+    introPlayed = true;
+    const reduced =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) {
+      introPhase = "ready";
+      return;
+    }
+    introPhase = "center";
+    if (introTimer !== null) window.clearTimeout(introTimer);
+    introTimer = window.setTimeout(() => {
+      introPhase = "ready";
+    }, 560);
+  }
+
   function remoteOnlyBundles(): BundleRecord[] {
     if (!projectsOverview) return [];
     const localIds = new Set(projectsOverview.projects.map((p) => p.project_id));
@@ -379,7 +408,12 @@
       if (isInitial && snap.onboarding_needed) {
         showOnboarding = true;
         reopenedOnboarding = false;
+        introPhase = "ready";
+        introPlayed = true;
         return;
+      }
+      if (isInitial) {
+        startIntroChoreography();
       }
       await loadProjects();
       if (isInitial && snap.authenticated && !snap.config.paused) {
@@ -477,9 +511,8 @@
   }
 
   async function uploadAllProjects() {
-    if (!projectsOverview) return;
-    const modified = projectsOverview.projects.filter((p) => p.has_local_changes);
-    const targets = modified.length > 0 ? modified : projectsOverview.projects;
+    const targets = pendingUploadProjects();
+    if (targets.length === 0) return;
     const targetIds = targets.map((p) => p.project_id);
     optimisticUploadingIds = Array.from(new Set([...optimisticUploadingIds, ...targetIds]));
     try {
@@ -531,10 +564,9 @@
   }
 
   async function cancelAllActiveUploads() {
-    const active = activeQueueJobs();
     optimisticUploadingIds = [];
     try {
-      await Promise.all(active.map((j) => api.cancelUploadJob(j.job_id)));
+      await api.cancelAllUploadJobs();
       await loadProjects();
     } catch (e) {
       showToast("error", String(e));
@@ -814,11 +846,17 @@
 
   onDestroy(() => {
     if (toastTimer !== null) window.clearTimeout(toastTimer);
+    if (introTimer !== null) window.clearTimeout(introTimer);
     unlistenRefresh?.();
     unlistenNav?.();
     unlistenQueue?.();
   });
 </script>
+
+<div class="ambient-canvas" aria-hidden="true">
+  <div class="ambient-orb ambient-orb-1"></div>
+  <div class="ambient-orb ambient-orb-2"></div>
+</div>
 
 {#if snapshot && showOnboarding}
   <OnboardingWizard
@@ -838,11 +876,13 @@
     </main>
   </div>
 {:else}
-  <div class="app-shell">
+  <div class="app-shell" class:intro-centering={introPhase === "center"}>
     <!-- LEFT COLUMN: GitHub Circular Avatar + Orbiting Loading Dots + Status Pills -->
-    <aside class="profile-pane">
+    <aside class="profile-pane" class:intro-centered={introPhase === "center"}>
       <div class="profile-brand" data-tauri-drag-region>
-        <h2 class="profile-brand-title" data-tauri-drag-region>AgySync</h2>
+        <h2 class="profile-brand-title" data-tauri-drag-region>
+          <span class="brand-agy">Agy</span><span class="brand-sync">Sync</span>
+        </h2>
         <span class="profile-brand-os" data-tauri-drag-region>
           {osLabel(projectsOverview?.current_os ?? "windows")}
         </span>
@@ -1010,11 +1050,19 @@
     </aside>
 
     <!-- RIGHT COLUMN: Borderless Minimalist Project List / Simple Settings -->
-    <main class="projects-pane">
+    <main class="projects-pane" class:intro-hidden={introPhase === "center"}>
       {#if toast}
         <div class="soft-toast {toast.kind}">
           <span>{toast.text}</span>
-          <button class="btn btn-ghost btn-sm" onclick={() => (toast = null)}>✕</button>
+          <button
+            class="action-icon-btn toast-close-btn"
+            aria-label="Cerrar aviso"
+            onclick={() => (toast = null)}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </button>
         </div>
       {/if}
 
@@ -1057,11 +1105,11 @@
                   <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M18 6L6 18" />
                 </svg>
               </button>
-            {:else if projectsOverview && projectsOverview.projects.length > 0}
+            {:else if pendingUploadProjects().length > 0}
               <button
                 class="action-icon-btn accent"
-                title="Subir todos los proyectos modificados"
-                aria-label="Subir todos"
+                title={`Subir ${pendingUploadProjects().length} proyecto(s) pendiente(s)`}
+                aria-label="Subir pendientes"
                 disabled={busy}
                 onclick={uploadAllProjects}
               >
@@ -1505,8 +1553,15 @@
       {:else if view === "conflicts"}
         <header class="projects-header" data-tauri-drag-region>
           <div class="projects-header-left">
-            <button class="btn btn-ghost btn-sm" onclick={() => (view = "projects")}>
-              ← Volver
+            <button
+              class="action-icon-btn"
+              title="Volver a proyectos"
+              aria-label="Volver"
+              onclick={() => (view = "projects")}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15 18l-6-6 6-6" />
+              </svg>
             </button>
           </div>
           <div class="projects-header-center" data-tauri-drag-region>
@@ -1554,8 +1609,15 @@
       {:else if view === "settings"}
         <header class="projects-header" data-tauri-drag-region>
           <div class="projects-header-left">
-            <button class="btn btn-ghost btn-sm" onclick={() => (view = "projects")}>
-              ← Volver
+            <button
+              class="action-icon-btn"
+              title="Volver a proyectos"
+              aria-label="Volver"
+              onclick={() => (view = "projects")}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15 18l-6-6 6-6" />
+              </svg>
             </button>
           </div>
           <div class="projects-header-center" data-tauri-drag-region>
@@ -1582,12 +1644,13 @@
               </div>
             </div>
             <button
-              class="btn btn-sm"
+              class="setting-icon-btn"
+              title="Abrir repositorio privado en GitHub"
+              aria-label="Abrir repositorio en GitHub"
               disabled={!githubRepoUrl()}
               onclick={openPrivateRepoInBrowser}
             >
-              Abrir en GitHub
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path stroke-linecap="round" stroke-linejoin="round" d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6" />
                 <path stroke-linecap="round" stroke-linejoin="round" d="M15 3h6v6M10 14L21 3" />
               </svg>
@@ -1601,15 +1664,23 @@
                 {snapshot.config.default_projects_dir ?? snapshot.suggested_projects_dir}
               </div>
             </div>
-            <button class="btn btn-sm" disabled={busy} onclick={changeDefaultProjectsDir}>
-              Cambiar...
+            <button
+              class="setting-icon-btn"
+              title="Cambiar carpeta para proyectos"
+              aria-label="Cambiar carpeta"
+              disabled={busy}
+              onclick={changeDefaultProjectsDir}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
+              </svg>
             </button>
           </div>
 
           <div class="setting-row">
             <div>
               <div class="setting-title">Iniciar con el sistema</div>
-              <div class="setting-desc">Opcional: AgySync ya arranca y se cierra automáticamente junto a Antigravity.</div>
+              <div class="setting-desc">AgySync ya arranca y se cierra automáticamente junto a Antigravity.</div>
             </div>
             <label class="switch">
               <input
@@ -1627,7 +1698,7 @@
           <div class="setting-row">
             <div>
               <div class="setting-title">Subir cambios al cerrar Antigravity</div>
-              <div class="setting-desc">Envía automáticamente tus proyectos editados en segundo plano.</div>
+              <div class="setting-desc">Envía tus proyectos editados automáticamente en segundo plano.</div>
             </div>
             <label class="switch">
               <input
@@ -1645,7 +1716,7 @@
           <div class="setting-row">
             <div>
               <div class="setting-title">Cerrar al terminar las subidas</div>
-              <div class="setting-desc">Cierra el icono de la bandeja automáticamente cuando termine la cola.</div>
+              <div class="setting-desc">Oculta el icono de la bandeja cuando termine la cola pendiente.</div>
             </div>
             <label class="switch">
               <input
@@ -1663,10 +1734,17 @@
           <div class="setting-row">
             <div>
               <div class="setting-title">Asistente de configuración</div>
-              <div class="setting-desc">Vuelve a recorrer los pasos iniciales cuando lo necesites.</div>
+              <div class="setting-desc">Recorre de nuevo los pasos iniciales cuando lo necesites.</div>
             </div>
-            <button class="btn btn-sm" onclick={reopenOnboardingWizard}>
-              Abrir asistente
+            <button
+              class="setting-icon-btn"
+              title="Abrir asistente de configuración"
+              aria-label="Abrir asistente"
+              onclick={reopenOnboardingWizard}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z" />
+              </svg>
             </button>
           </div>
 
@@ -1679,8 +1757,17 @@
                   : "No conectado"}
               </div>
             </div>
-            <button class="btn btn-danger btn-sm" disabled={busy} onclick={disconnectAccount}>
-              Cerrar sesión
+            <button
+              class="setting-icon-btn danger"
+              title="Cerrar sesión de GitHub"
+              aria-label="Cerrar sesión"
+              disabled={busy}
+              onclick={disconnectAccount}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M16 17l5-5-5-5M21 12H9" />
+              </svg>
             </button>
           </div>
         </div>

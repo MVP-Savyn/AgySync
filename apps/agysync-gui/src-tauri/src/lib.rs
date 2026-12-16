@@ -102,6 +102,7 @@ pub fn run() {
             commands::enqueue_all_projects_upload,
             commands::get_upload_queue_status,
             commands::cancel_upload_job_cmd,
+            commands::cancel_all_upload_jobs_cmd,
             commands::dismiss_upload_job_cmd,
             commands::retry_upload_job_cmd,
             commands::download_and_restore_bundle,

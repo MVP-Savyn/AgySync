@@ -388,6 +388,7 @@ export const api = {
   getUploadQueueStatus: () => invoke<UploadQueueFile>("get_upload_queue_status"),
   cancelUploadJob: (jobId: string) =>
     invoke<boolean>("cancel_upload_job_cmd", { jobId }),
+  cancelAllUploadJobs: () => invoke<number>("cancel_all_upload_jobs_cmd"),
   dismissUploadJob: (jobId: string) =>
     invoke<boolean>("dismiss_upload_job_cmd", { jobId }),
   retryUploadJob: (jobId: string, gofileConsentGranted: boolean) =>

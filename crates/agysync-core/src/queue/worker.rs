@@ -25,6 +25,11 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 static CANCELED_JOB_IDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static QUEUE_FILE_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn queue_file_lock() -> &'static Mutex<()> {
+    QUEUE_FILE_MUTEX.get_or_init(|| Mutex::new(()))
+}
 
 fn canceled_jobs_set() -> &'static Mutex<HashSet<String>> {
     CANCELED_JOB_IDS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -214,7 +219,7 @@ pub fn mark_projects_dirty_from_hook_stdin(
     Ok((count, parsed.fully_idle.unwrap_or(false)))
 }
 
-pub fn load_upload_queue(paths: &AppPaths) -> Result<UploadQueueFile> {
+fn load_upload_queue_unlocked(paths: &AppPaths) -> Result<UploadQueueFile> {
     let f = paths.upload_queue_file();
     if !f.is_file() {
         return Ok(UploadQueueFile::default());
@@ -227,9 +232,23 @@ pub fn load_upload_queue(paths: &AppPaths) -> Result<UploadQueueFile> {
     Ok(serde_json::from_str(clean)?)
 }
 
-pub fn save_upload_queue(paths: &AppPaths, queue: &UploadQueueFile) -> Result<()> {
+fn save_upload_queue_unlocked(paths: &AppPaths, queue: &UploadQueueFile) -> Result<()> {
     let serialized = serde_json::to_string_pretty(queue)?;
     atomic_write_str(&paths.upload_queue_file(), &format!("{serialized}\n"))
+}
+
+pub fn load_upload_queue(paths: &AppPaths) -> Result<UploadQueueFile> {
+    let _guard = queue_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    load_upload_queue_unlocked(paths)
+}
+
+pub fn save_upload_queue(paths: &AppPaths, queue: &UploadQueueFile) -> Result<()> {
+    let _guard = queue_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    save_upload_queue_unlocked(paths, queue)
 }
 
 pub fn is_job_active(status: UploadJobStatus) -> bool {
@@ -428,7 +447,10 @@ pub fn enqueue_all_dirty_projects(
 
 pub fn cancel_upload_job(paths: &AppPaths, job_id: &str) -> Result<bool> {
     mark_job_canceled_in_memory(job_id);
-    let mut queue = load_upload_queue(paths)?;
+    let _guard = queue_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut queue = load_upload_queue_unlocked(paths)?;
     let mut changed = false;
     for job in &mut queue.jobs {
         if job.job_id == job_id
@@ -450,9 +472,32 @@ pub fn cancel_upload_job(paths: &AppPaths, job_id: &str) -> Result<bool> {
         }
     }
     if changed {
-        save_upload_queue(paths, &queue)?;
+        save_upload_queue_unlocked(paths, &queue)?;
     }
     Ok(changed)
+}
+
+/// Atomically cancel ALL active or awaiting upload jobs in a single locked write.
+pub fn cancel_all_active_uploads(paths: &AppPaths) -> Result<usize> {
+    let _guard = queue_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut queue = load_upload_queue_unlocked(paths)?;
+    let mut count = 0usize;
+    let now = Utc::now();
+    for job in &mut queue.jobs {
+        if is_job_active(job.status) || job.status == UploadJobStatus::AwaitingGofileConsent {
+            mark_job_canceled_in_memory(&job.job_id);
+            job.status = UploadJobStatus::Canceled;
+            job.speed_bytes_per_sec = 0;
+            job.updated_at = now;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        save_upload_queue_unlocked(paths, &queue)?;
+    }
+    Ok(count)
 }
 
 /// Remove a non-active job (Failed / Canceled / Done) from `upload_queue.json`.
@@ -658,15 +703,13 @@ pub fn process_upload_queue_with_callback(
         }
     };
 
-    let queue_io_lock = Mutex::new(());
-
     let mutate_queue = |f: &dyn Fn(&mut UploadQueueFile)| -> Result<()> {
-        let _guard = queue_io_lock
+        let _guard = queue_file_lock()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut queue = load_upload_queue(&effective)?;
+        let mut queue = load_upload_queue_unlocked(&effective)?;
         f(&mut queue);
-        save_upload_queue(&effective, &queue)?;
+        save_upload_queue_unlocked(&effective, &queue)?;
         if let Some(cb) = on_queue_change {
             cb(&queue);
         }
@@ -697,10 +740,10 @@ pub fn process_upload_queue_with_callback(
 
     loop {
         let batch: Vec<UploadJob> = {
-            let _guard = queue_io_lock
+            let _guard = queue_file_lock()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let queue = load_upload_queue(&effective)?;
+            let queue = load_upload_queue_unlocked(&effective)?;
             queue
                 .jobs
                 .iter()

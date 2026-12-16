@@ -160,9 +160,27 @@ pub fn atomic_write_bytes(target: &Path, data: &[u8]) -> Result<()> {
         .sync_all()
         .map_err(|e| AgySyncError::io_path(target, e))?;
 
-    tmp.persist(target)
-        .map_err(|e| AgySyncError::io_path(target, e.error))?;
-    Ok(())
+    // On Windows, `MoveFileExW` can transiently return `ERROR_ACCESS_DENIED` (5) or
+    // `ERROR_SHARING_VIOLATION` (32) if another thread/antivirus momentarily holds a read handle.
+    let mut attempt = 0u32;
+    loop {
+        match tmp.persist(target) {
+            Ok(_) => return Ok(()),
+            Err(persist_err) => {
+                let raw = persist_err.error.raw_os_error();
+                let retryable = persist_err.error.kind() == std::io::ErrorKind::PermissionDenied
+                    || raw == Some(5)
+                    || raw == Some(32);
+                if retryable && attempt < 8 {
+                    attempt += 1;
+                    tmp = persist_err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(20 * u64::from(attempt)));
+                    continue;
+                }
+                return Err(AgySyncError::io_path(target, persist_err.error));
+            }
+        }
+    }
 }
 
 /// Atomically write UTF-8 text to `target`.

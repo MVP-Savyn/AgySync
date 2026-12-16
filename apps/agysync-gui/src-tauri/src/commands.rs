@@ -30,9 +30,10 @@ use agysync_core::providers::{
     GofileClient, GofileDownloadOutcome, GOFILE_PRIVACY_WARNING,
 };
 use agysync_core::queue::{
-    cancel_upload_job, dismiss_upload_job, enqueue_project_upload as core_enqueue_project_upload,
-    grant_gofile_consent_and_retry, has_active_uploads, load_dirty_projects, load_upload_queue,
-    recover_orphaned_jobs, retry_upload_job,
+    cancel_all_active_uploads, cancel_upload_job, dismiss_upload_job,
+    enqueue_project_upload as core_enqueue_project_upload, grant_gofile_consent_and_retry,
+    has_active_uploads, load_dirty_projects, load_upload_queue, recover_orphaned_jobs,
+    retry_upload_job,
 };
 use agysync_core::skill::{install_skill, is_skill_installed, uninstall_skill};
 use agysync_core::sync_orchestrator::SyncOrchestrator;
@@ -710,22 +711,16 @@ pub async fn enqueue_all_projects_upload(
             discover_projects(&effective, &cfg, Some(&manifest), &opts).map_err(err_str)?;
 
         let targets: Vec<DiscoveredProject> = if only_modified {
-            let modified: Vec<_> = projects
-                .iter()
+            projects
+                .into_iter()
                 .filter(|p| p.has_local_changes)
-                .cloned()
-                .collect();
-            if modified.is_empty() {
-                projects
-            } else {
-                modified
-            }
+                .collect()
         } else {
             projects
         };
 
         if targets.is_empty() {
-            return Err("No hay proyectos locales configurados para trasladar.".to_string());
+            return Ok(Vec::new());
         }
 
         let mut jobs = Vec::with_capacity(targets.len());
@@ -767,6 +762,21 @@ pub async fn cancel_upload_job_cmd(app: AppHandle, job_id: String) -> Result<boo
             let _ = app.emit("agysync:queue-update", &q);
         }
         Ok(cancelled)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cancel_all_upload_jobs_cmd(app: AppHandle) -> Result<usize, String> {
+    run_blocking(move || {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let cfg = load_config(&paths).map_err(err_str)?;
+        let effective = paths.with_config_overrides(&cfg);
+        let count = cancel_all_active_uploads(&effective).map_err(err_str)?;
+        if let Ok(q) = load_upload_queue(&effective) {
+            let _ = app.emit("agysync:queue-update", &q);
+        }
+        Ok(count)
     })
     .await
 }
