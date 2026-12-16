@@ -36,6 +36,7 @@
 
   // Project transfer interactive states
   let expandedProjectId = $state<string | null>(null);
+  let optimisticUploadingIds = $state<string[]>([]);
   let selectedDownloadOs = $state<Record<string, OsKind>>({});
   let pendingOverwrite = $state<{
     projectId: string;
@@ -68,6 +69,17 @@
       cx: 69 + radius * Math.cos(angle),
       cy: 69 + radius * Math.sin(angle),
       delaySec: ((i - 12) * 0.1).toFixed(2),
+    };
+  });
+
+  // 8 mini clockwise opacity-wave dots shown per project while queued or uploading
+  const miniOrbitDots = Array.from({ length: 8 }, (_, i) => {
+    const angle = (i * 45 - 90) * (Math.PI / 180);
+    const radius = 10.5;
+    return {
+      cx: 15 + radius * Math.cos(angle),
+      cy: 15 + radius * Math.sin(angle),
+      delaySec: ((i - 8) * 0.11).toFixed(2),
     };
   });
 
@@ -278,6 +290,28 @@
     return projectsOverview?.remote_bundles.filter((b) => b.project_id === projectId) ?? [];
   }
 
+  function isProjectFullySynced(proj: DiscoveredProject): boolean {
+    const job = latestJobForProject(proj.project_id);
+    const jobActive = job ? isJobActive(job.status) : false;
+    if (jobActive || optimisticUploadingIds.includes(proj.project_id)) {
+      return false;
+    }
+    const remoteList = bundlesForProject(proj.project_id);
+    const latestBundle = remoteList[0] ?? null;
+    if (!latestBundle) return false;
+    return !proj.has_local_changes && !hasNewerRemoteVersion(proj, remoteList);
+  }
+
+  function sortedLocalProjects(): DiscoveredProject[] {
+    if (!projectsOverview) return [];
+    return [...projectsOverview.projects].sort((a, b) => {
+      const aSynced = isProjectFullySynced(a) ? 1 : 0;
+      const bSynced = isProjectFullySynced(b) ? 1 : 0;
+      if (aSynced !== bSynced) return aSynced - bSynced;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    });
+  }
+
   function remoteOnlyBundles(): BundleRecord[] {
     if (!projectsOverview) return [];
     const localIds = new Set(projectsOverview.projects.map((p) => p.project_id));
@@ -287,7 +321,12 @@
   }
 
   function isOrbitSpinning(): boolean {
-    return initialSyncing || syncingNow || activeQueueJobs().length > 0;
+    return (
+      initialSyncing ||
+      syncingNow ||
+      activeQueueJobs().length > 0 ||
+      optimisticUploadingIds.length > 0
+    );
   }
 
   function primaryStatusKind(): TrayHealth {
@@ -426,27 +465,28 @@
     provider: BundleProviderKind | null = null,
     gofileConsent = false
   ) {
-    busy = true;
+    if (!optimisticUploadingIds.includes(proj.project_id)) {
+      optimisticUploadingIds = [...optimisticUploadingIds, proj.project_id];
+    }
     try {
       await api.enqueueProjectUpload(proj.project_id, provider, gofileConsent);
-      await loadProjects();
     } catch (e) {
+      optimisticUploadingIds = optimisticUploadingIds.filter((id) => id !== proj.project_id);
       showToast("error", String(e));
-    } finally {
-      busy = false;
     }
   }
 
   async function uploadAllProjects() {
-    busy = true;
+    if (!projectsOverview) return;
+    const modified = projectsOverview.projects.filter((p) => p.has_local_changes);
+    const targets = modified.length > 0 ? modified : projectsOverview.projects;
+    const targetIds = targets.map((p) => p.project_id);
+    optimisticUploadingIds = Array.from(new Set([...optimisticUploadingIds, ...targetIds]));
     try {
-      const jobs = await api.enqueueAllProjectsUpload(true);
-      showToast("info", `Subiendo ${jobs.length} proyecto(s) en segundo plano.`);
-      await loadProjects();
+      await api.enqueueAllProjectsUpload(true);
     } catch (e) {
+      optimisticUploadingIds = optimisticUploadingIds.filter((id) => !targetIds.includes(id));
       showToast("error", String(e));
-    } finally {
-      busy = false;
     }
   }
 
@@ -471,9 +511,30 @@
     }
   }
 
-  async function cancelJob(jobId: string) {
+  async function cancelJob(jobId: string, projectId?: string) {
+    if (projectId) {
+      optimisticUploadingIds = optimisticUploadingIds.filter((id) => id !== projectId);
+    }
     try {
       await api.cancelUploadJob(jobId);
+      await loadProjects();
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  }
+
+  async function cancelProjectUpload(projectId: string, job: UploadJob | null) {
+    optimisticUploadingIds = optimisticUploadingIds.filter((id) => id !== projectId);
+    if (job && isJobActive(job.status)) {
+      await cancelJob(job.job_id, projectId);
+    }
+  }
+
+  async function cancelAllActiveUploads() {
+    const active = activeQueueJobs();
+    optimisticUploadingIds = [];
+    try {
+      await Promise.all(active.map((j) => api.cancelUploadJob(j.job_id)));
       await loadProjects();
     } catch (e) {
       showToast("error", String(e));
@@ -744,6 +805,10 @@
         projectsOverview.upload_queue = queue;
         projectsOverview.active_uploads = queue.jobs.some((j) => isJobActive(j.status));
       }
+      if (optimisticUploadingIds.length > 0) {
+        const queuedOrFinished = new Set(queue.jobs.map((j) => j.project_id));
+        optimisticUploadingIds = optimisticUploadingIds.filter((id) => !queuedOrFinished.has(id));
+      }
     });
   });
 
@@ -981,7 +1046,18 @@
                 <path stroke-linecap="round" stroke-linejoin="round" d="M3 12a9 9 0 0015.36 6.36L21 16m0 5v-5h-5" />
               </svg>
             </button>
-            {#if projectsOverview && projectsOverview.projects.length > 0}
+            {#if activeQueueJobs().length > 0 || optimisticUploadingIds.length > 0}
+              <button
+                class="action-icon-btn cancel-btn"
+                title="Cancelar todas las subidas en curso"
+                aria-label="Cancelar subidas"
+                onclick={cancelAllActiveUploads}
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M18 6L6 18" />
+                </svg>
+              </button>
+            {:else if projectsOverview && projectsOverview.projects.length > 0}
               <button
                 class="action-icon-btn accent"
                 title="Subir todos los proyectos modificados"
@@ -1093,14 +1169,15 @@
           <!-- Local projects (updated in-place, never duplicated) -->
           {#if projectsOverview.projects.length > 0}
             <div class="project-list">
-              {#each projectsOverview.projects as proj}
+              {#each sortedLocalProjects() as proj (proj.project_id)}
                 {@const remoteList = bundlesForProject(proj.project_id)}
                 {@const latestBundle = remoteList[0] ?? null}
                 {@const hasNewerRemote = hasNewerRemoteVersion(proj, remoteList)}
                 {@const job = latestJobForProject(proj.project_id)}
                 {@const jobActive = job ? isJobActive(job.status) : false}
+                {@const isUploading = jobActive || optimisticUploadingIds.includes(proj.project_id)}
                 {@const isFullySynced =
-                  !jobActive && Boolean(latestBundle) && !proj.has_local_changes && !hasNewerRemote}
+                  !isUploading && Boolean(latestBundle) && !proj.has_local_changes && !hasNewerRemote}
                 {@const isExpanded = expandedProjectId === proj.project_id}
                 {@const jobPct =
                   job && job.total_bytes > 0
@@ -1133,17 +1210,21 @@
                               : "Cambios pendientes de subir"}
                         ></span>
                         <span class="project-name">{proj.name}</span>
-                        {#if jobActive && job}
+                        {#if isUploading}
                           <span class="pill syncing" style="padding: 2px 8px; font-size: 11px">
-                            {job.status === "compressing"
-                              ? "Preparando..."
-                              : job.status === "verifying"
-                                ? "Guardando..."
-                                : job.status === "cleaning_old"
-                                  ? "Finalizando..."
-                                  : `${jobPct}%`}
-                            {#if job.status === "uploading" && job.speed_bytes_per_sec > 0}
-                              · {formatSpeed(job.speed_bytes_per_sec)}
+                            {#if !job || job.status === "pending"}
+                              En cola...
+                            {:else if job.status === "compressing"}
+                              Preparando...
+                            {:else if job.status === "verifying"}
+                              Guardando...
+                            {:else if job.status === "cleaning_old"}
+                              Finalizando...
+                            {:else}
+                              {jobPct}%
+                              {#if job.speed_bytes_per_sec > 0}
+                                · {formatSpeed(job.speed_bytes_per_sec)}
+                              {/if}
                             {/if}
                           </span>
                         {/if}
@@ -1156,9 +1237,13 @@
                         <span class="project-size">{formatBytes(proj.estimated_source_bytes)}</span>
                       </div>
 
-                      {#if jobActive}
+                      {#if isUploading}
                         <div class="project-inline-progress">
-                          <div class="project-inline-fill" style="width: {jobPct}%"></div>
+                          <div
+                            class="project-inline-fill"
+                            class:indeterminate={!job || job.status === "pending" || job.status === "compressing"}
+                            style="width: {job && job.status !== 'pending' && job.status !== 'compressing' ? jobPct : 35}%"
+                          ></div>
                         </div>
                       {:else if job && job.status === "failed"}
                         <div class="project-inline-error">
@@ -1188,7 +1273,39 @@
                     </div>
 
                     <div class="project-actions">
-                      {#if isFullySynced}
+                      {#if isUploading}
+                        <span
+                          class="project-loading-dots"
+                          title="Subiendo proyecto..."
+                          aria-label="Subiendo proyecto"
+                        >
+                          <svg width="26" height="26" viewBox="0 0 30 30" aria-hidden="true">
+                            {#each miniOrbitDots as dot}
+                              <circle
+                                class="mini-orbit-dot"
+                                cx={dot.cx}
+                                cy={dot.cy}
+                                r="2"
+                                fill="var(--primary)"
+                                style="animation-delay: {dot.delaySec}s"
+                              />
+                            {/each}
+                          </svg>
+                        </span>
+                        <button
+                          class="action-icon-btn cancel-btn"
+                          title="Cancelar subida"
+                          aria-label="Cancelar subida"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            void cancelProjectUpload(proj.project_id, job);
+                          }}
+                        >
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M6 6l12 12M18 6L6 18" />
+                          </svg>
+                        </button>
+                      {:else if isFullySynced}
                         <span
                           class="synced-check"
                           title="Actualizado en este equipo y en la nube"
@@ -1203,7 +1320,7 @@
                           <button
                             class="action-icon-btn"
                             class:accent={!proj.has_local_changes}
-                            disabled={syncingNow || busy || jobActive}
+                            disabled={syncingNow || busy}
                             title="Descargar versión más reciente de la nube"
                             aria-label="Actualizar proyecto"
                             onclick={(e) => {
@@ -1218,13 +1335,13 @@
                           </button>
                         {/if}
 
-                        {#if proj.has_local_changes || !latestBundle || jobActive}
+                        {#if proj.has_local_changes || !latestBundle}
                           <button
                             class="action-icon-btn"
                             class:accent={proj.has_local_changes || !latestBundle}
                             title="Subir proyecto a la nube"
                             aria-label="Subir proyecto"
-                            disabled={busy || jobActive}
+                            disabled={busy}
                             onclick={(e) => {
                               e.stopPropagation();
                               void uploadProject(proj);

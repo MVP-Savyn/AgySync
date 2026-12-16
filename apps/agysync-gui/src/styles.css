@@ -1093,6 +1093,15 @@ body {
   color: #ffffff;
 }
 
+.action-icon-btn.cancel-btn {
+  color: var(--muted);
+}
+
+.action-icon-btn.cancel-btn:hover:not(:disabled) {
+  background: var(--red-soft);
+  color: var(--red-text);
+}
+
 .state-dot {
   width: 7px;
   height: 7px;
@@ -1252,6 +1261,35 @@ body {
   background: var(--green-soft);
   flex-shrink: 0;
   animation: agyFadeIn 220ms ease-out;
+}
+
+.project-loading-dots {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  animation: agyFadeIn 180ms ease-out;
+}
+
+.mini-orbit-dot {
+  opacity: 0.16;
+  animation: agyMiniDotWave 0.88s linear infinite;
+}
+
+@keyframes agyMiniDotWave {
+  0% {
+    opacity: 1;
+  }
+  20% {
+    opacity: 0.65;
+  }
+  48% {
+    opacity: 0.22;
+  }
+  100% {
+    opacity: 0.14;
+  }
 }
 
 .project-details {
@@ -1422,6 +1460,20 @@ body {
   height: 100%;
   background: var(--primary);
   transition: width 220ms ease-out;
+}
+
+.project-inline-fill.indeterminate {
+  animation: agyBarPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes agyBarPulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 .project-inline-error {
@@ -1602,8 +1654,9 @@ body {
   }
 
   /* Pure opacity pulse (zero spatial motion) remains visible as a subtle loading indicator */
-  .orbit-dot.active {
-    animation-duration: 1.6s !important;
+  .orbit-dot.active,
+  .mini-orbit-dot {
+    animation-duration: 1.4s !important;
     animation-iteration-count: infinite !important;
   }
 }

@@ -1,4 +1,6 @@
-use crate::tray::{update_tray_health, update_tray_with_tooltip};
+use crate::tray::{
+    ensure_in_process_upload_worker, update_tray_health, update_tray_with_tooltip,
+};
 use agysync_core::auth::{
     complete_github_setup, provision_github_vault, resolve_active_token_or_recover,
     resolve_github_client_id, resolve_github_client_secret, resolve_oauth_callback_port,
@@ -30,7 +32,7 @@ use agysync_core::providers::{
 use agysync_core::queue::{
     cancel_upload_job, dismiss_upload_job, enqueue_project_upload as core_enqueue_project_upload,
     grant_gofile_consent_and_retry, has_active_uploads, load_dirty_projects, load_upload_queue,
-    retry_upload_job, spawn_detached_worker,
+    recover_orphaned_jobs, retry_upload_job,
 };
 use agysync_core::skill::{install_skill, is_skill_installed, uninstall_skill};
 use agysync_core::sync_orchestrator::SyncOrchestrator;
@@ -196,6 +198,7 @@ fn build_dashboard_snapshot_sync() -> Result<DashboardSnapshot, String> {
     let skill_installed = is_skill_installed(&effective);
     let antigravity_detected = effective.antigravity_dir.is_dir();
     let has_baked_client_id = resolve_github_client_id(&config.auth).is_ok();
+    let _ = recover_orphaned_jobs(&effective);
     let upload_queue = load_upload_queue(&effective).unwrap_or_default();
     let active_uploads = upload_queue.jobs.iter().any(|j| j.status.is_active());
     let dirty_projects_count = load_dirty_projects(&effective)
@@ -586,6 +589,7 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
             .then_with(|| a.project_name.cmp(&b.project_name))
     });
 
+    let _ = recover_orphaned_jobs(&effective);
     let upload_queue = load_upload_queue(&effective).unwrap_or_default();
     let dirty_project_ids = load_dirty_projects(&effective)
         .map(|d| d.projects.into_keys().collect())
@@ -673,16 +677,15 @@ pub async fn enqueue_project_upload(
         )
         .map_err(err_str)?;
 
-        let cli_bin = resolve_cli_binary_path();
-        spawn_detached_worker(&cli_bin, &effective).map_err(err_str)?;
-        update_tray_with_tooltip(
-            &app,
-            TrayHealth::Syncing,
-            &format!("agysync — En cola: {}...", project.name),
-        );
         if let Ok(q) = load_upload_queue(&effective) {
             let _ = app.emit("agysync:queue-update", &q);
         }
+        ensure_in_process_upload_worker(&app);
+        update_tray_with_tooltip(
+            &app,
+            TrayHealth::Syncing,
+            &format!("agysync — Subiendo {}...", project.name),
+        );
         Ok(job)
     })
     .await
@@ -731,16 +734,15 @@ pub async fn enqueue_all_projects_upload(
             jobs.push(job);
         }
 
-        let cli_bin = resolve_cli_binary_path();
-        spawn_detached_worker(&cli_bin, &effective).map_err(err_str)?;
-        update_tray_with_tooltip(
-            &app,
-            TrayHealth::Syncing,
-            &format!("agysync — Trasladando {} proyecto(s)...", jobs.len()),
-        );
         if let Ok(q) = load_upload_queue(&effective) {
             let _ = app.emit("agysync:queue-update", &q);
         }
+        ensure_in_process_upload_worker(&app);
+        update_tray_with_tooltip(
+            &app,
+            TrayHealth::Syncing,
+            &format!("agysync — Subiendo {} proyecto(s)...", jobs.len()),
+        );
         Ok(jobs)
     })
     .await
@@ -824,12 +826,11 @@ pub async fn retry_upload_job_cmd(
         };
 
         if updated {
-            let cli_bin = resolve_cli_binary_path();
-            spawn_detached_worker(&cli_bin, &effective).map_err(err_str)?;
-            update_tray_with_tooltip(&app, TrayHealth::Syncing, "agysync — Reintentando subida...");
             if let Ok(q) = load_upload_queue(&effective) {
                 let _ = app.emit("agysync:queue-update", &q);
             }
+            ensure_in_process_upload_worker(&app);
+            update_tray_with_tooltip(&app, TrayHealth::Syncing, "agysync — Reintentando subida...");
         }
         Ok(updated)
     })

@@ -31,8 +31,7 @@ pub fn save_transfers_manifest(paths: &AppPaths, manifest: &TransfersManifest) -
 /// commit it in the Vault, and push to the remote Git repository.
 ///
 /// Safety invariant: returns `Ok(previous_same_os_bundle)` ONLY after `git push` is confirmed.
-/// If `git push` fails, restores the previous local `transfers.json` and returns `Err` so the
-/// caller never deletes the previous remote bundle prematurely.
+/// If `git push` fails, returns `Err` so the caller never deletes the previous remote bundle prematurely.
 pub fn commit_and_push_bundle_record(
     paths: &AppPaths,
     config: &SyncConfig,
@@ -40,6 +39,33 @@ pub fn commit_and_push_bundle_record(
     new_bundle: BundleRecord,
     allow_local_only: bool,
 ) -> Result<Option<BundleRecord>> {
+    let mut results = commit_and_push_bundle_records_batch(
+        paths,
+        config,
+        token,
+        &[new_bundle],
+        allow_local_only,
+    )?;
+    Ok(results.pop().and_then(|(_, prev)| prev))
+}
+
+/// Atomically upsert a batch of `new_bundles` in `vault/transfers.json`, commit ONCE,
+/// and confirm a single `git push` to the remote Vault repository.
+///
+/// Eliminates N-1 redundant HTTPS Git push roundtrips when uploading multiple projects while
+/// strictly preserving the per-OS retention invariant: returns previous same-OS bundles ONLY
+/// after `git push` succeeds.
+pub fn commit_and_push_bundle_records_batch(
+    paths: &AppPaths,
+    config: &SyncConfig,
+    token: Option<&str>,
+    new_bundles: &[BundleRecord],
+    allow_local_only: bool,
+) -> Result<Vec<(BundleRecord, Option<BundleRecord>)>> {
+    if new_bundles.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let effective = paths.with_config_overrides(config);
     // Serialize Vault git commits & pushes with SyncOrchestrator so background memory pushes
     // never race with `transfers.json` updates on the same branch.
@@ -54,22 +80,38 @@ pub fn commit_and_push_bundle_record(
     }
 
     let mut manifest = load_transfers_manifest(&effective)?;
-    let key = BundleRecord::retention_key(&new_bundle.project_id, &new_bundle.source_os);
-    let mut previous = manifest.bundles.insert(key.clone(), new_bundle.clone());
+    let mut previous_map: Vec<(BundleRecord, Option<BundleRecord>)> =
+        Vec::with_capacity(new_bundles.len());
+    for bundle in new_bundles {
+        let key = BundleRecord::retention_key(&bundle.project_id, &bundle.source_os);
+        let prev = manifest.bundles.insert(key, bundle.clone());
+        previous_map.push((bundle.clone(), prev));
+    }
 
     save_transfers_manifest(&effective, &manifest)?;
 
-    let msg = format!(
-        "bundle({}:{}): {} ({} bytes)",
-        new_bundle.project_name, new_bundle.source_os, key, new_bundle.total_size_bytes
-    );
+    let msg = if new_bundles.len() == 1 {
+        let b = &new_bundles[0];
+        let key = BundleRecord::retention_key(&b.project_id, &b.source_os);
+        format!(
+            "bundle({}:{}): {} ({} bytes)",
+            b.project_name, b.source_os, key, b.total_size_bytes
+        )
+    } else {
+        let names = new_bundles
+            .iter()
+            .map(|b| b.project_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("bundles({}): {}", new_bundles.len(), names)
+    };
     git.commit_all(&msg)?;
 
     // Optimistic single-roundtrip push first (avoids an unnecessary `git fetch` on every upload).
     // Only fall back to `pull_rebase` + re-merge + retry if the remote moved ahead concurrently.
     match git.push(&config.git.branch, token)? {
-        PushOutcome::Pushed => Ok(previous),
-        PushOutcome::NoRemote if allow_local_only => Ok(previous),
+        PushOutcome::Pushed => Ok(previous_map),
+        PushOutcome::NoRemote if allow_local_only => Ok(previous_map),
         PushOutcome::NoRemote => Err(AgySyncError::Transfer(
             "Vault has no Git remote configured; cannot confirm transfers.json push".to_string(),
         )),
@@ -80,23 +122,28 @@ pub fn commit_and_push_bundle_record(
                 &SystemClock,
                 token,
             );
-            // Re-verify our bundle entry survived rebase recovery (e.g. if another PC edited
-            // `transfers.json` concurrently and rebase reset to `origin/<branch>`).
+            // Re-verify all batch entries survived rebase recovery.
             let mut merged = load_transfers_manifest(&effective)?;
-            let needs_recommit = merged.bundles.get(&key) != Some(&new_bundle);
-            if needs_recommit {
-                if let Some(prev_remote) = merged.bundles.insert(key.clone(), new_bundle.clone()) {
-                    if prev_remote.archive_sha256 != new_bundle.archive_sha256 {
-                        previous = Some(prev_remote);
+            let mut needs_recommit = false;
+            for (bundle, prev_slot) in &mut previous_map {
+                let key = BundleRecord::retention_key(&bundle.project_id, &bundle.source_os);
+                if merged.bundles.get(&key) != Some(bundle) {
+                    needs_recommit = true;
+                    if let Some(prev_remote) = merged.bundles.insert(key, bundle.clone()) {
+                        if prev_remote.archive_sha256 != bundle.archive_sha256 {
+                            *prev_slot = Some(prev_remote);
+                        }
                     }
                 }
+            }
+            if needs_recommit {
                 save_transfers_manifest(&effective, &merged)?;
                 git.commit_all(&msg)?;
             }
 
             match git.push(&config.git.branch, token)? {
-                PushOutcome::Pushed => Ok(previous),
-                PushOutcome::NoRemote if allow_local_only => Ok(previous),
+                PushOutcome::Pushed => Ok(previous_map),
+                PushOutcome::NoRemote if allow_local_only => Ok(previous_map),
                 PushOutcome::NoRemote => Err(AgySyncError::Transfer(
                     "Vault has no Git remote configured; cannot confirm transfers.json push"
                         .to_string(),

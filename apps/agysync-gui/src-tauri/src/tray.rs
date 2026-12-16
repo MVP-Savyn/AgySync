@@ -2,7 +2,10 @@ use agysync_core::auth::{resolve_active_token_or_recover, KeyringSecretStore};
 use agysync_core::config::{load_config, save_config, AppPaths};
 use agysync_core::manifest::load_state;
 use agysync_core::models::{OsKind, TrayHealth, UploadJobStatus};
-use agysync_core::queue::{has_active_uploads, load_upload_queue};
+use agysync_core::queue::{
+    has_active_uploads, is_worker_running, load_upload_queue, process_upload_queue_with_callback,
+    recover_orphaned_jobs, WorkerEndpoints,
+};
 use agysync_core::sync_orchestrator::SyncOrchestrator;
 use agysync_core::vault_sync::SystemClock;
 use std::fs;
@@ -180,6 +183,47 @@ pub fn update_tray_with_tooltip(app: &AppHandle, health: TrayHealth, tooltip: &s
     }
 }
 
+/// Drain `~/.agysync/upload_queue.json` directly inside a background thread of the GUI process
+/// (avoiding external CLI worker spawn overhead and delivering zero-latency live progress events
+/// to the Svelte UI). Coordinates safely with CLI hooks via `worker.lock`.
+pub fn ensure_in_process_upload_worker(app: &AppHandle) {
+    let Ok(paths) = AppPaths::detect() else {
+        return;
+    };
+    let Ok(cfg) = load_config(&paths) else {
+        return;
+    };
+    let eff = paths.with_config_overrides(&cfg);
+    if is_worker_running(&eff) {
+        return;
+    }
+
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let Ok(paths) = AppPaths::detect() else {
+            return;
+        };
+        let Ok(cfg) = load_config(&paths) else {
+            return;
+        };
+        let store = KeyringSecretStore::default();
+        let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
+        let endpoints = WorkerEndpoints::from_env();
+        let emit_handle = handle.clone();
+        let _ = process_upload_queue_with_callback(
+            &paths,
+            &cfg,
+            token.as_deref(),
+            &endpoints,
+            &SystemClock,
+            Some(&move |queue| {
+                let _ = emit_handle.emit("agysync:queue-update", queue);
+            }),
+        );
+        let _ = handle.emit("agysync:refresh", ());
+    });
+}
+
 /// Persistent background monitor that reflects detached upload worker progress in the System Tray,
 /// emits live `agysync:queue-update` events to the Svelte UI, reveals the window on single-instance
 /// wakeup flags, and honors companion auto-exit alongside Antigravity once uploads drain.
@@ -211,9 +255,18 @@ fn spawn_upload_queue_monitor(app: AppHandle, companion_mode: bool) {
                 continue;
             };
             let eff = paths.with_config_overrides(&cfg);
+            let _ = recover_orphaned_jobs(&eff);
             let Ok(queue) = load_upload_queue(&eff) else {
                 continue;
             };
+
+            let has_pending = queue
+                .jobs
+                .iter()
+                .any(|j| j.status == UploadJobStatus::Pending);
+            if has_pending && !is_worker_running(&eff) {
+                ensure_in_process_upload_worker(&app);
+            }
 
             let active_jobs: Vec<_> = queue
                 .jobs

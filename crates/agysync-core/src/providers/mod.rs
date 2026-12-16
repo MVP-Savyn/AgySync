@@ -5,7 +5,8 @@ pub mod transfers_manifest;
 pub use github_releases::{parse_github_owner_repo, CreatedRelease, GitHubReleasesClient};
 pub use gofile::{watch_downloads_for_file, GofileClient, GofileDownloadOutcome};
 pub use transfers_manifest::{
-    commit_and_push_bundle_record, load_transfers_manifest, save_transfers_manifest,
+    commit_and_push_bundle_record, commit_and_push_bundle_records_batch, load_transfers_manifest,
+    save_transfers_manifest,
 };
 
 use crate::bundler::{archive_project_streaming, ArchiveOptions};
@@ -106,14 +107,22 @@ pub struct PublishRequest<'a> {
     pub allow_local_only_vault: bool,
 }
 
-/// End-to-end safe bundle publication implementing the mandatory 4-step per-OS retention sequence:
-/// 1. Compress + chunk in streaming (`tar` + `zstdmt`)
-/// 2. Upload all new files/parts under a new tag/folder & verify sizes + SHA-256
-/// 3. Atomically update `vault/transfers.json` (`{project_id}:{source_os}`) and confirm `git push`
-/// 4. ONLY after step 3 succeeds, delete the previous bundle for that SAME `(project_id, source_os)`
-///    (never touching bundles from other OSes).
+#[derive(Debug, Clone)]
+pub enum StagedUpload {
+    Ready(Box<BundleRecord>),
+    NeedsGofileConsent {
+        total_size_bytes: u64,
+        reason: String,
+        privacy_warning: String,
+    },
+}
+
+/// Phase 1+2 of bundle publication: compress in streaming (`tar` + `zstdmt`), upload parts
+/// to GitHub Private Releases or Gofile, and verify sizes + SHA-256.
+/// Does NOT touch `transfers.json` or delete any previous release — safe to run in parallel
+/// across multiple projects before committing a single batched `transfers.json` push!
 #[allow(clippy::too_many_arguments)]
-pub fn publish_project_bundle<F>(
+pub fn upload_project_bundle_stage<F>(
     paths: &AppPaths,
     config: &SyncConfig,
     req: &PublishRequest<'_>,
@@ -121,7 +130,7 @@ pub fn publish_project_bundle<F>(
     gofile_client: &GofileClient,
     clock: &dyn Clock,
     mut on_progress: F,
-) -> Result<PublishOutcome>
+) -> Result<StagedUpload>
 where
     F: FnMut(&str, u64, u64, usize, usize) + Send,
 {
@@ -166,7 +175,7 @@ where
         privacy_warning,
     } = selection
     {
-        return Ok(PublishOutcome::NeedsGofileConsent {
+        return Ok(StagedUpload::NeedsGofileConsent {
             total_size_bytes: archive.total_size_bytes,
             reason,
             privacy_warning,
@@ -347,6 +356,82 @@ where
         parts: uploaded_parts,
     };
 
+    Ok(StagedUpload::Ready(Box::new(bundle)))
+}
+
+/// Phase 4 of bundle publication: safely delete the replaced previous bundle of the SAME
+/// `(project_id, source_os)`. Must ONLY be called after `transfers.json` push is confirmed.
+pub fn cleanup_previous_same_os_bundle(
+    config: &SyncConfig,
+    prev: &BundleRecord,
+    github_token: Option<&str>,
+    gh_client: &GitHubReleasesClient,
+    gofile_client: &GofileClient,
+) -> bool {
+    match prev.provider {
+        BundleProviderKind::GithubRelease => {
+            if let (Some(prev_gh), Some(token), Some(remote_url)) =
+                (&prev.github, github_token, config.git.remote_url.as_deref())
+            {
+                if let Ok((owner, repo)) = parse_github_owner_repo(remote_url) {
+                    let _ = gh_client.delete_release_and_tag(&owner, &repo, prev_gh, token);
+                    return true;
+                }
+            }
+            false
+        }
+        BundleProviderKind::Gofile => {
+            if let Some(prev_gf) = &prev.gofile {
+                let _ = gofile_client.delete_previous_bundle(prev_gf);
+                return true;
+            }
+            false
+        }
+    }
+}
+
+/// End-to-end safe bundle publication implementing the mandatory 4-step per-OS retention sequence:
+/// 1. Compress + chunk in streaming (`tar` + `zstdmt`)
+/// 2. Upload all new files/parts under a new tag/folder & verify sizes + SHA-256
+/// 3. Atomically update `vault/transfers.json` (`{project_id}:{source_os}`) and confirm `git push`
+/// 4. ONLY after step 3 succeeds, delete the previous bundle for that SAME `(project_id, source_os)`
+///    (never touching bundles from other OSes).
+#[allow(clippy::too_many_arguments)]
+pub fn publish_project_bundle<F>(
+    paths: &AppPaths,
+    config: &SyncConfig,
+    req: &PublishRequest<'_>,
+    gh_client: &GitHubReleasesClient,
+    gofile_client: &GofileClient,
+    clock: &dyn Clock,
+    mut on_progress: F,
+) -> Result<PublishOutcome>
+where
+    F: FnMut(&str, u64, u64, usize, usize) + Send,
+{
+    let bundle = match upload_project_bundle_stage(
+        paths,
+        config,
+        req,
+        gh_client,
+        gofile_client,
+        clock,
+        &mut on_progress,
+    )? {
+        StagedUpload::Ready(b) => *b,
+        StagedUpload::NeedsGofileConsent {
+            total_size_bytes,
+            reason,
+            privacy_warning,
+        } => {
+            return Ok(PublishOutcome::NeedsGofileConsent {
+                total_size_bytes,
+                reason,
+                privacy_warning,
+            });
+        }
+    };
+
     // Step 3: Commit & push transfers.json BEFORE deleting any previous same-OS version!
     let previous_same_os = commit_and_push_bundle_record(
         paths,
@@ -368,24 +453,13 @@ where
             bundle.parts.len(),
             bundle.parts.len(),
         );
-        match prev.provider {
-            BundleProviderKind::GithubRelease => {
-                if let (Some(prev_gh), Some(token), Some(remote_url)) =
-                    (&prev.github, req.github_token, config.git.remote_url.as_deref())
-                {
-                    if let Ok((owner, repo)) = parse_github_owner_repo(remote_url) {
-                        let _ = gh_client.delete_release_and_tag(&owner, &repo, prev_gh, token);
-                        replaced_previous = true;
-                    }
-                }
-            }
-            BundleProviderKind::Gofile => {
-                if let Some(prev_gf) = &prev.gofile {
-                    let _ = gofile_client.delete_previous_bundle(prev_gf);
-                    replaced_previous = true;
-                }
-            }
-        }
+        replaced_previous = cleanup_previous_same_os_bundle(
+            config,
+            &prev,
+            req.github_token,
+            gh_client,
+            gofile_client,
+        );
     }
 
     Ok(PublishOutcome::Published {

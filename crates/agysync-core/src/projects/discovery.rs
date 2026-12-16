@@ -291,8 +291,9 @@ pub fn inspect_project_dir(
 /// Derive a deterministic `project_id`:
 /// 1. If the directory is a Git repo with a root commit and/or normalized remote, hash
 ///    `"{root_commit}|{normalized_remote}"` into `proj_<12hex>` (identical across Windows/Linux/macOS!).
-/// 2. Otherwise reuse any persisted `existing_id` from `config.toml`, or generate a new stable
-///    `proj_<12hex>` from UUID v4.
+/// 2. Otherwise reuse any persisted `existing_id` from `config.toml`.
+/// 3. Otherwise deterministically hash `"dir|{folder_name_lowercase}"` so non-Git projects always
+///    resolve to the exact same `proj_<12hex>` across restarts and across Windows/Linux/macOS.
 pub fn compute_stable_project_id(dir: &Path, existing_id: Option<&str>) -> String {
     if dir.join(".git").exists() {
         let root_commit = git_stdout(dir, &["rev-list", "--max-parents=0", "HEAD"])
@@ -318,6 +319,15 @@ pub fn compute_stable_project_id(dir: &Path, existing_id: Option<&str>) -> Strin
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
+    }
+
+    if let Some(folder) = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        let digest = sha256_bytes(format!("dir|{folder}").as_bytes());
+        return format!("proj_{}", &digest[..12]);
     }
 
     let raw = Uuid::new_v4().simple().to_string();
@@ -759,15 +769,17 @@ mod tests {
         assert!(id_a.starts_with("proj_"));
         assert_eq!(id_a, id_b);
 
-        // Non-git folder preserves existing id if provided, otherwise generates proj_*
+        // Non-git folder preserves existing id if provided, otherwise derives a deterministic proj_*
         let plain = tmp.path().join("plain_dir");
         fs::create_dir_all(&plain).unwrap();
         assert_eq!(
             compute_stable_project_id(&plain, Some("proj_custom123456")),
             "proj_custom123456"
         );
-        let generated = compute_stable_project_id(&plain, None);
-        assert!(generated.starts_with("proj_"));
+        let generated_1 = compute_stable_project_id(&plain, None);
+        let generated_2 = compute_stable_project_id(&plain, None);
+        assert!(generated_1.starts_with("proj_"));
+        assert_eq!(generated_1, generated_2, "non-git project_id must be deterministic");
     }
 
     #[test]
