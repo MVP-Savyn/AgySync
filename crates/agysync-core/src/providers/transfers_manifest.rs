@@ -1,8 +1,11 @@
 use crate::config::{atomic_write_str, AppPaths};
 use crate::error::{AgySyncError, Result};
 use crate::git_engine::{GitEngine, PushOutcome};
-use crate::models::{BundleRecord, SyncConfig, TransfersManifest};
+use crate::locking::SyncLock;
+use crate::models::{BundleRecord, OsKind, SyncConfig, TransfersManifest};
+use crate::vault_sync::SystemClock;
 use std::fs;
+use std::time::Duration;
 
 /// Load `~/.agysync/vault/transfers.json`, returning an empty manifest if absent.
 pub fn load_transfers_manifest(paths: &AppPaths) -> Result<TransfersManifest> {
@@ -38,8 +41,20 @@ pub fn commit_and_push_bundle_record(
     allow_local_only: bool,
 ) -> Result<Option<BundleRecord>> {
     let effective = paths.with_config_overrides(config);
+    // Serialize Vault git commits & pushes with SyncOrchestrator so background memory pushes
+    // never race with `transfers.json` updates on the same branch.
+    let _vault_lock = SyncLock::acquire_with_timeout(&effective, Duration::from_secs(30))?;
+
     let git = GitEngine::new(&effective.vault_dir);
     git.ensure_initialized(&config.git.branch, config.git.remote_url.as_deref())?;
+    if config.git.remote_url.is_some() {
+        let _ = git.pull_rebase(
+            &config.git.branch,
+            OsKind::current().as_str(),
+            &SystemClock,
+            token,
+        );
+    }
 
     let mut manifest = load_transfers_manifest(&effective)?;
     let key = BundleRecord::retention_key(&new_bundle.project_id, &new_bundle.source_os);
@@ -59,8 +74,25 @@ pub fn commit_and_push_bundle_record(
         PushOutcome::NoRemote => Err(AgySyncError::Transfer(
             "Vault has no Git remote configured; cannot confirm transfers.json push".to_string(),
         )),
-        PushOutcome::OfflineOrFailed(reason) => Err(AgySyncError::Transfer(format!(
-            "Failed to push transfers.json to Vault remote (previous remote bundle preserved): {reason}"
-        ))),
+        PushOutcome::OfflineOrFailed(first_reason) => {
+            // Retry once after pull-rebase in case another machine or worker pushed concurrently.
+            let _ = git.pull_rebase(
+                &config.git.branch,
+                OsKind::current().as_str(),
+                &SystemClock,
+                token,
+            );
+            match git.push(&config.git.branch, token)? {
+                PushOutcome::Pushed => Ok(previous),
+                PushOutcome::NoRemote if allow_local_only => Ok(previous),
+                PushOutcome::NoRemote => Err(AgySyncError::Transfer(
+                    "Vault has no Git remote configured; cannot confirm transfers.json push"
+                        .to_string(),
+                )),
+                PushOutcome::OfflineOrFailed(reason) => Err(AgySyncError::Transfer(format!(
+                    "Failed to push transfers.json to Vault remote (previous remote bundle preserved): {reason} (initial: {first_reason})"
+                ))),
+            }
+        }
     }
 }
