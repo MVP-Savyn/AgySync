@@ -177,6 +177,8 @@ fn detached_worker_continues_after_session_end_and_updates_transfers_json() {
         alias: "work-proj".to_string(),
         local_path: proj_dir.clone(),
         project_id: Some("proj_detached0001".to_string()),
+        last_synced_sha256: None,
+        last_synced_at_unix_secs: None,
     });
     save_config(&paths, &cfg).unwrap();
 

@@ -538,11 +538,15 @@ mod tests {
                     alias: "nested".to_string(),
                     local_path: PathBuf::from(r"C:\Users\T0xic\Mi Espacio\Proyecto Café"),
                     project_id: None,
+                    last_synced_sha256: None,
+                    last_synced_at_unix_secs: None,
                 },
                 WorkspaceMapping {
                     alias: "sync".to_string(),
                     local_path: PathBuf::from(r"D:\PROJECTS\AntigravitySYNC"),
                     project_id: None,
+                    last_synced_sha256: None,
+                    last_synced_at_unix_secs: None,
                 },
             ],
         )
@@ -557,11 +561,15 @@ mod tests {
                     alias: "nested".to_string(),
                     local_path: PathBuf::from("/home/t0xic/trabajo/Proyecto Café"),
                     project_id: None,
+                    last_synced_sha256: None,
+                    last_synced_at_unix_secs: None,
                 },
                 WorkspaceMapping {
                     alias: "sync".to_string(),
                     local_path: PathBuf::from("/home/t0xic/dev/AntigravitySYNC"),
                     project_id: None,
+                    last_synced_sha256: None,
+                    last_synced_at_unix_secs: None,
                 },
             ],
         )
@@ -576,11 +584,15 @@ mod tests {
                     alias: "nested".to_string(),
                     local_path: PathBuf::from("/Users/t0xic/Documents/Proyecto Café"),
                     project_id: None,
+                    last_synced_sha256: None,
+                    last_synced_at_unix_secs: None,
                 },
                 WorkspaceMapping {
                     alias: "sync".to_string(),
                     local_path: PathBuf::from("/Users/t0xic/Code/AntigravitySYNC"),
                     project_id: None,
+                    last_synced_sha256: None,
+                    last_synced_at_unix_secs: None,
                 },
             ],
         )

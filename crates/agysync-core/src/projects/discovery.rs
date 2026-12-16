@@ -171,7 +171,25 @@ pub fn discover_projects(
 
     let mut by_id: BTreeMap<String, DiscoveredProject> = BTreeMap::new();
     for project in inspected {
-        by_id.entry(project.project_id.clone()).or_insert(project);
+        let is_explicit_ws = config.workspaces.iter().any(|w| {
+            w.project_id.as_deref() == Some(project.project_id.as_str())
+                && if cfg!(target_os = "windows") {
+                    normalize_existing_dir(&w.local_path)
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&project.local_path.to_string_lossy())
+                } else {
+                    normalize_existing_dir(&w.local_path) == project.local_path
+                }
+        });
+        match by_id.get(&project.project_id) {
+            None => {
+                by_id.insert(project.project_id.clone(), project);
+            }
+            Some(_) if is_explicit_ws => {
+                by_id.insert(project.project_id.clone(), project);
+            }
+            Some(_) => {}
+        }
     }
 
     let mut result: Vec<DiscoveredProject> = by_id.into_values().collect();
@@ -229,25 +247,30 @@ pub fn inspect_project_dir(
     let (estimated_source_bytes, latest_mtime_unix_secs) =
         scan_project_metrics(dir, extra_excludes);
 
-    let last_bundle = transfers.and_then(|t| {
+    let latest_any_bundle = transfers.and_then(|t| {
+        t.bundles
+            .values()
+            .filter(|b| b.project_id == project_id)
+            .max_by_key(|b| b.created_at)
+    });
+    let same_os_bundle = transfers.and_then(|t| {
         let key = crate::models::BundleRecord::retention_key(&project_id, current_os);
         t.bundles.get(&key)
     });
+    let synced_at_ref = workspace_mapping.and_then(|w| w.last_synced_at_unix_secs);
 
-    let has_local_changes = match last_bundle {
+    let reference_ts = [
+        same_os_bundle.map(|b| b.created_at.timestamp()),
+        latest_any_bundle.map(|b| b.created_at.timestamp()),
+        synced_at_ref,
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+
+    let has_local_changes = match reference_ts {
         None => true,
-        Some(bundle) => {
-            let bundle_ts = bundle.created_at.timestamp();
-            if latest_mtime_unix_secs > bundle_ts {
-                true
-            } else if is_git_repo {
-                git_stdout(dir, &["status", "--porcelain"])
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false)
-            } else {
-                false
-            }
-        }
+        Some(ref_ts) => latest_mtime_unix_secs > ref_ts,
     };
 
     Ok(DiscoveredProject {
@@ -261,6 +284,7 @@ pub fn inspect_project_dir(
         latest_mtime_unix_secs,
         estimated_source_bytes,
         alias: workspace_mapping.map(|w| w.alias.clone()),
+        synced_bundle_sha256: workspace_mapping.and_then(|w| w.last_synced_sha256.clone()),
     })
 }
 
@@ -765,6 +789,8 @@ mod tests {
             alias: "my-app".to_string(),
             local_path: proj.clone(),
             project_id: Some("proj_fixed000001".to_string()),
+            last_synced_sha256: None,
+            last_synced_at_unix_secs: None,
         });
 
         let found = discover_projects(&paths, &cfg, None, &ProjectDiscoveryOptions::default()).unwrap();
@@ -791,5 +817,49 @@ mod tests {
         assert!(!is_reasonable_project_dir(Path::new("/System/Library"), &paths));
         assert!(is_reasonable_project_dir(Path::new(r"D:\PROJECTS\MyApp"), &paths));
         assert!(is_reasonable_project_dir(Path::new("/home/user/projects/app"), &paths));
+    }
+
+    #[test]
+    fn uploaded_dirty_git_repo_reports_up_to_date_until_files_change() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("dirty_repo");
+        fs::create_dir_all(&proj).unwrap();
+        run_git(&proj, &["init", "-b", "main"]);
+        run_git(&proj, &["config", "user.name", "tester"]);
+        run_git(&proj, &["config", "user.email", "tester@example.com"]);
+        atomic_write_str(&proj.join("README.md"), "initial\n").unwrap();
+        run_git(&proj, &["add", "."]);
+        run_git(&proj, &["commit", "-m", "init"]);
+        // Uncommitted modification (git status --porcelain is non-empty)
+        atomic_write_str(&proj.join("README.md"), "edited locally\n").unwrap();
+
+        let id = compute_stable_project_id(&proj, None);
+        let mut transfers = TransfersManifest::default();
+        let key = crate::models::BundleRecord::retention_key(&id, "windows");
+        transfers.bundles.insert(
+            key,
+            crate::models::BundleRecord {
+                project_id: id.clone(),
+                project_name: "dirty_repo".to_string(),
+                git_remote: None,
+                source_os: "windows".to_string(),
+                machine_name: "TEST-PC".to_string(),
+                machine_id: Some("mach_test0000000001".to_string()),
+                created_at: chrono::Utc::now() + chrono::Duration::seconds(5),
+                provider: crate::models::BundleProviderKind::GithubRelease,
+                is_public_link: false,
+                total_size_bytes: 128,
+                archive_sha256: "abc".to_string(),
+                github: None,
+                gofile: None,
+                parts: Vec::new(),
+            },
+        );
+
+        let inspected = inspect_project_dir(&proj, None, Some(&transfers), "windows", &[]).unwrap();
+        assert!(
+            !inspected.has_local_changes,
+            "freshly uploaded working tree must report up-to-date even with uncommitted git edits"
+        );
     }
 }

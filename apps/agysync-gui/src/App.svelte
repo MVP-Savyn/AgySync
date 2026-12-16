@@ -35,6 +35,7 @@
   let toast = $state<{ kind: "info" | "error"; text: string } | null>(null);
 
   // Project transfer interactive states
+  let expandedProjectId = $state<string | null>(null);
   let selectedDownloadOs = $state<Record<string, OsKind>>({});
   let pendingOverwrite = $state<{
     projectId: string;
@@ -115,6 +116,79 @@
     if (diffSec < 3600) return `Hace ${Math.floor(diffSec / 60)} min`;
     if (diffSec < 86400) return `Hace ${Math.floor(diffSec / 3600)} h`;
     return new Date(iso).toLocaleDateString();
+  }
+
+  function formatExactDateTime(iso: string): string {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString(undefined, {
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  function toggleExpandProject(id: string) {
+    expandedProjectId = expandedProjectId === id ? null : id;
+  }
+
+  function isFromThisMachine(bundle: BundleRecord): boolean {
+    if (!projectsOverview) return false;
+    if (bundle.machine_id && projectsOverview.current_machine_id) {
+      return bundle.machine_id === projectsOverview.current_machine_id;
+    }
+    return (
+      bundle.source_os === projectsOverview.current_os &&
+      bundle.machine_name.trim().toLowerCase() ===
+        projectsOverview.current_machine_name.trim().toLowerCase()
+    );
+  }
+
+  function hasNewerRemoteVersion(proj: DiscoveredProject, remoteList: BundleRecord[]): boolean {
+    const latest = remoteList[0];
+    if (!latest) return false;
+    if (proj.synced_bundle_sha256 && proj.synced_bundle_sha256 === latest.archive_sha256) {
+      return false;
+    }
+    if (isFromThisMachine(latest)) {
+      return false;
+    }
+    const latestTs = Math.floor(new Date(latest.created_at).getTime() / 1000);
+    const ownBundle = remoteList.find((b) => isFromThisMachine(b));
+    const ownTs = ownBundle ? Math.floor(new Date(ownBundle.created_at).getTime() / 1000) : 0;
+    return latestTs > Math.max(proj.latest_mtime_unix_secs, ownTs);
+  }
+
+  async function openProjectFolder(path: string) {
+    try {
+      await api.openLocalFolder(path);
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  }
+
+  async function changeProjectLocation(proj: DiscoveredProject) {
+    const selected = await openFolderDialog({
+      directory: true,
+      multiple: false,
+      defaultPath: proj.local_path,
+      title: `Nueva ubicación local para '${proj.name}'`,
+    });
+    if (typeof selected !== "string" || !selected.trim()) return;
+    busy = true;
+    try {
+      projectsOverview = await api.remapProjectLocation(
+        proj.project_id,
+        proj.name,
+        selected.trim()
+      );
+      showToast("info", `Ubicación de '${proj.name}' actualizada.`);
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      busy = false;
+    }
   }
 
   function osLabel(os: OsKind | string): string {
@@ -207,7 +281,9 @@
   function remoteOnlyBundles(): BundleRecord[] {
     if (!projectsOverview) return [];
     const localIds = new Set(projectsOverview.projects.map((p) => p.project_id));
-    return projectsOverview.remote_bundles.filter((b) => !localIds.has(b.project_id));
+    return projectsOverview.remote_bundles.filter(
+      (b) => !localIds.has(b.project_id) && !isFromThisMachine(b)
+    );
   }
 
   function isOrbitSpinning(): boolean {
@@ -1019,117 +1095,241 @@
             <div class="project-list">
               {#each projectsOverview.projects as proj}
                 {@const remoteList = bundlesForProject(proj.project_id)}
+                {@const latestBundle = remoteList[0] ?? null}
+                {@const hasNewerRemote = hasNewerRemoteVersion(proj, remoteList)}
                 {@const job = latestJobForProject(proj.project_id)}
                 {@const jobActive = job ? isJobActive(job.status) : false}
+                {@const isFullySynced =
+                  !jobActive && Boolean(latestBundle) && !proj.has_local_changes && !hasNewerRemote}
+                {@const isExpanded = expandedProjectId === proj.project_id}
                 {@const jobPct =
                   job && job.total_bytes > 0
                     ? Math.min(100, Math.round((job.bytes_processed / job.total_bytes) * 100))
                     : 0}
 
-                <div class="project-row">
-                  <div class="project-main">
-                    <div class="project-name-line">
-                      <span
-                        class="state-dot {proj.has_local_changes ? 'modified' : 'synced'}"
-                        title={proj.has_local_changes ? "Cambios pendientes de subir" : "Al día en la nube"}
-                      ></span>
-                      <span class="project-name">{proj.name}</span>
-                      {#if jobActive && job}
-                        <span class="pill syncing" style="padding: 2px 8px; font-size: 11px">
-                          {job.status === "compressing"
-                            ? "Preparando..."
-                            : job.status === "verifying"
-                              ? "Verificando..."
-                              : `${jobPct}%`}
-                          {#if job.speed_bytes_per_sec > 0}
-                            · {formatSpeed(job.speed_bytes_per_sec)}
-                          {/if}
+                <div
+                  class="project-card"
+                  class:expanded={isExpanded}
+                  role="button"
+                  tabindex="0"
+                  aria-expanded={isExpanded}
+                  onclick={() => toggleExpandProject(proj.project_id)}
+                  onkeydown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      toggleExpandProject(proj.project_id);
+                    }
+                  }}
+                >
+                  <div class="project-row-head">
+                    <div class="project-main">
+                      <div class="project-name-line">
+                        <span
+                          class="state-dot {isFullySynced ? 'synced' : 'modified'}"
+                          title={isFullySynced
+                            ? "Al día en este equipo y en la nube"
+                            : hasNewerRemote
+                              ? "Hay una versión más reciente en la nube"
+                              : "Cambios pendientes de subir"}
+                        ></span>
+                        <span class="project-name">{proj.name}</span>
+                        {#if jobActive && job}
+                          <span class="pill syncing" style="padding: 2px 8px; font-size: 11px">
+                            {job.status === "compressing"
+                              ? "Preparando..."
+                              : job.status === "verifying"
+                                ? "Guardando..."
+                                : job.status === "cleaning_old"
+                                  ? "Finalizando..."
+                                  : `${jobPct}%`}
+                            {#if job.status === "uploading" && job.speed_bytes_per_sec > 0}
+                              · {formatSpeed(job.speed_bytes_per_sec)}
+                            {/if}
+                          </span>
+                        {/if}
+                      </div>
+
+                      <div class="project-path-row">
+                        <span class="project-path" title={proj.local_path}>
+                          {proj.local_path}
                         </span>
+                        <span class="project-size">{formatBytes(proj.estimated_source_bytes)}</span>
+                      </div>
+
+                      {#if jobActive}
+                        <div class="project-inline-progress">
+                          <div class="project-inline-fill" style="width: {jobPct}%"></div>
+                        </div>
+                      {:else if job && job.status === "failed"}
+                        <div class="project-inline-error">
+                          <span>{friendlyJobError(job.last_error)}</span>
+                          <button
+                            class="onboarding-link-btn"
+                            style="padding: 0; color: var(--text-strong)"
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void retryJob(job.job_id, false);
+                            }}
+                          >
+                            Reintentar
+                          </button>
+                          <button
+                            class="onboarding-link-btn"
+                            style="padding: 0"
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void dismissJob(job.job_id);
+                            }}
+                          >
+                            Descartar
+                          </button>
+                        </div>
                       {/if}
                     </div>
 
-                    <div class="project-path-row">
-                      <span class="project-path" title={proj.local_path}>
-                        {proj.local_path}
-                        {#if remoteList.length > 0}
-                          · {remoteList.map((b) => osLabel(b.source_os)).join(", ")}
+                    <div class="project-actions">
+                      {#if isFullySynced}
+                        <span
+                          class="synced-check"
+                          title="Actualizado en este equipo y en la nube"
+                          aria-label="Actualizado"
+                        >
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                          </svg>
+                        </span>
+                      {:else}
+                        {#if hasNewerRemote}
+                          <button
+                            class="action-icon-btn"
+                            class:accent={!proj.has_local_changes}
+                            disabled={syncingNow || busy || jobActive}
+                            title="Descargar versión más reciente de la nube"
+                            aria-label="Actualizar proyecto"
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void updateExistingProject(proj);
+                            }}
+                          >
+                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                              <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 13" />
+                              <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v8m0 0l-3-3m3 3l3-3" />
+                            </svg>
+                          </button>
                         {/if}
-                      </span>
-                      <span class="project-size">{formatBytes(proj.estimated_source_bytes)}</span>
+
+                        {#if proj.has_local_changes || !latestBundle || jobActive}
+                          <button
+                            class="action-icon-btn"
+                            class:accent={proj.has_local_changes || !latestBundle}
+                            title="Subir proyecto a la nube"
+                            aria-label="Subir proyecto"
+                            disabled={busy || jobActive}
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void uploadProject(proj);
+                            }}
+                          >
+                            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                              <path stroke-linecap="round" stroke-linejoin="round" d="M7 18a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 15" />
+                              <path stroke-linecap="round" stroke-linejoin="round" d="M12 19v-7m0 0l-3 3m3-3l3 3" />
+                            </svg>
+                          </button>
+                        {/if}
+                      {/if}
                     </div>
-
-                    {#if jobActive}
-                      <div class="project-inline-progress">
-                        <div class="project-inline-fill" style="width: {jobPct}%"></div>
-                      </div>
-                    {:else if job && job.status === "failed"}
-                      <div class="project-inline-error">
-                        <span>{friendlyJobError(job.last_error)}</span>
-                        <button
-                          class="onboarding-link-btn"
-                          style="padding: 0; color: var(--text-strong)"
-                          onclick={() => retryJob(job.job_id, false)}
-                        >
-                          Reintentar
-                        </button>
-                        <button
-                          class="onboarding-link-btn"
-                          style="padding: 0"
-                          onclick={() => dismissJob(job.job_id)}
-                        >
-                          Descartar
-                        </button>
-                      </div>
-                    {/if}
                   </div>
 
-                  <div class="project-actions">
-                    {#if remoteList.length > 1}
-                      <select
-                        class="select-input"
-                        value={selectedDownloadOs[proj.project_id] ?? remoteList[0].source_os}
-                        onchange={(e) => {
-                          selectedDownloadOs = {
-                            ...selectedDownloadOs,
-                            [proj.project_id]: e.currentTarget.value as OsKind,
-                          };
-                        }}
-                      >
-                        {#each remoteList as b}
-                          <option value={b.source_os}>{osLabel(b.source_os)}</option>
-                        {/each}
-                      </select>
-                    {/if}
-
-                    {#if remoteList.length > 0}
-                      <button
-                        class="action-icon-btn"
-                        disabled={syncingNow || busy || jobActive}
-                        title="Descargar y actualizar en su carpeta actual"
-                        aria-label="Actualizar proyecto"
-                        onclick={() => updateExistingProject(proj)}
-                      >
-                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                          <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 13" />
-                          <path stroke-linecap="round" stroke-linejoin="round" d="M12 11v8m0 0l-3-3m3 3l3-3" />
-                        </svg>
-                      </button>
-                    {/if}
-
-                    <button
-                      class="action-icon-btn"
-                      class:accent={proj.has_local_changes}
-                      title="Subir proyecto a la nube"
-                      aria-label="Subir proyecto"
-                      disabled={busy || jobActive}
-                      onclick={() => uploadProject(proj)}
+                  {#if isExpanded}
+                    <div
+                      class="project-details"
+                      role="presentation"
+                      onclick={(e) => e.stopPropagation()}
                     >
-                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M7 18a4.6 4.4 0 010-9 5 4.5 0 019.6-1A3.5 3.5 0 0117 15" />
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 19v-7m0 0l-3 3m3-3l3 3" />
-                      </svg>
-                    </button>
-                  </div>
+                      <div class="project-details-grid">
+                        <div class="detail-item">
+                          <span class="detail-label">Última versión en la nube</span>
+                          {#if latestBundle}
+                            <span class="detail-value">
+                              {formatRelativeTime(latestBundle.created_at)}
+                              <span class="detail-muted">
+                                · {formatExactDateTime(latestBundle.created_at)} · {formatBytes(latestBundle.total_size_bytes)}
+                              </span>
+                            </span>
+                          {:else}
+                            <span class="detail-value detail-muted">Aún no se ha subido a la nube</span>
+                          {/if}
+                        </div>
+
+                        <div class="detail-item">
+                          <span class="detail-label">Subido desde</span>
+                          {#if latestBundle}
+                            <span class="detail-value">
+                              {latestBundle.machine_name}
+                              <span class="detail-chip">
+                                {isFromThisMachine(latestBundle)
+                                  ? "Este equipo"
+                                  : osLabel(latestBundle.source_os)}
+                              </span>
+                            </span>
+                          {:else}
+                            <span class="detail-value detail-muted">—</span>
+                          {/if}
+                        </div>
+                      </div>
+
+                      <div class="project-details-actions">
+                        <button
+                          class="btn btn-sm"
+                          onclick={() => openProjectFolder(proj.local_path)}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
+                          </svg>
+                          Abrir ubicación
+                        </button>
+
+                        <button
+                          class="btn btn-sm"
+                          disabled={busy || jobActive}
+                          onclick={() => changeProjectLocation(proj)}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                            <path stroke-linecap="round" stroke-linejoin="round" d="M12 20h9M16.5 3.5a2.121 2.121 0 113 3L7 19l-4 1 1-4 12.5-12.5z" />
+                          </svg>
+                          Cambiar ubicación
+                        </button>
+
+                        {#if remoteList.length > 1}
+                          <div class="detail-version-picker">
+                            <select
+                              class="select-input"
+                              value={selectedDownloadOs[proj.project_id] ?? remoteList[0].source_os}
+                              onchange={(e) => {
+                                selectedDownloadOs = {
+                                  ...selectedDownloadOs,
+                                  [proj.project_id]: e.currentTarget.value as OsKind,
+                                };
+                              }}
+                            >
+                              {#each remoteList as b}
+                                <option value={b.source_os}>
+                                  {osLabel(b.source_os)} ({b.machine_name})
+                                </option>
+                              {/each}
+                            </select>
+                            <button
+                              class="btn btn-ghost btn-sm"
+                              disabled={syncingNow || busy || jobActive}
+                              onclick={() => updateExistingProject(proj)}
+                            >
+                              Restaurar
+                            </button>
+                          </div>
+                        {/if}
+                      </div>
+                    </div>
+                  {/if}
                 </div>
               {/each}
             </div>

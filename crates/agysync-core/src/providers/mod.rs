@@ -99,6 +99,7 @@ pub struct PublishRequest<'a> {
     pub project: &'a DiscoveredProject,
     pub os: OsKind,
     pub machine_name: String,
+    pub machine_id: Option<String>,
     pub preferred_provider: Option<BundleProviderKind>,
     pub gofile_consent_granted: bool,
     pub github_token: Option<&'a str>,
@@ -122,7 +123,7 @@ pub fn publish_project_bundle<F>(
     mut on_progress: F,
 ) -> Result<PublishOutcome>
 where
-    F: FnMut(&str, u64, u64, usize, usize),
+    F: FnMut(&str, u64, u64, usize, usize) + Send,
 {
     let effective = paths.with_config_overrides(config);
     fs::create_dir_all(effective.staging_dir())
@@ -187,14 +188,17 @@ where
                 AgySyncError::Transfer("Vault Git remote_url is not configured".to_string())
             })?;
             let (owner, repo) = parse_github_owner_repo(remote_url)?;
-            // Ensure the GitHub repository has at least one commit so GitHub Releases API
-            // never returns HTTP 422 ("Repository is empty.").
-            let _ = crate::auth::ensure_vault_not_empty(
-                &effective,
-                config,
-                Some(token),
-                req.allow_local_only_vault,
-            );
+            // Fast-path: only bootstrap the Vault repo when local HEAD doesn't exist yet,
+            // avoiding an extra network `git fetch` on every upload. If GitHub still returns
+            // HTTP 422 ("Repository is empty."), bootstrap once and retry `create_release`.
+            if !crate::git_engine::GitEngine::new(&effective.vault_dir).has_head_commit() {
+                let _ = crate::auth::ensure_vault_not_empty(
+                    &effective,
+                    config,
+                    Some(token),
+                    req.allow_local_only_vault,
+                );
+            }
             let tag = format!(
                 "bundle-{}-{}-{}",
                 req.project.project_id,
@@ -211,14 +215,39 @@ where
                 total_parts
             );
 
-            let created = gh_client.create_release(&owner, &repo, &tag, &title, &body, token)?;
-            let upload_res = gh_client.upload_parts_parallel(
-                &created,
-                &archive.parts,
-                token,
-                3,
-                |_bytes, _count| {},
-            );
+            let created = match gh_client.create_release(&owner, &repo, &tag, &title, &body, token) {
+                Ok(c) => c,
+                Err(e) if e.to_string().contains("Repository is empty") => {
+                    let _ = crate::auth::ensure_vault_not_empty(
+                        &effective,
+                        config,
+                        Some(token),
+                        req.allow_local_only_vault,
+                    );
+                    gh_client.create_release(&owner, &repo, &tag, &title, &body, token)?
+                }
+                Err(e) => return Err(e),
+            };
+            let upload_res = {
+                let progress_cb = std::sync::Mutex::new(&mut on_progress);
+                gh_client.upload_parts_parallel(
+                    &created,
+                    &archive.parts,
+                    token,
+                    3,
+                    |bytes, count| {
+                        if let Ok(mut cb) = progress_cb.lock() {
+                            (*cb)(
+                                "uploading",
+                                bytes,
+                                archive.total_size_bytes,
+                                count,
+                                total_parts,
+                            );
+                        }
+                    },
+                )
+            };
 
             let parts = match upload_res {
                 Ok(p) => p,
@@ -307,6 +336,7 @@ where
         git_remote: req.project.git_remote.clone(),
         source_os: req.os.as_str().to_string(),
         machine_name: req.machine_name.clone(),
+        machine_id: req.machine_id.clone(),
         created_at: now,
         provider: provider_kind,
         is_public_link,
@@ -623,6 +653,7 @@ mod tests {
                 project: &project,
                 os: OsKind::Windows,
                 machine_name: "WIN-PC".to_string(),
+                machine_id: Some("mach_winpc0000000001".to_string()),
                 preferred_provider: None,
                 gofile_consent_granted: false,
                 github_token: Some("tok_test"),
@@ -650,6 +681,7 @@ mod tests {
                 project: &project,
                 os: OsKind::Linux,
                 machine_name: "CACHY-BOX".to_string(),
+                machine_id: Some("mach_linux0000000001".to_string()),
                 preferred_provider: None,
                 gofile_consent_granted: false,
                 github_token: Some("tok_test"),
@@ -679,6 +711,7 @@ mod tests {
                 project: &project,
                 os: OsKind::Windows,
                 machine_name: "WIN-PC".to_string(),
+                machine_id: Some("mach_winpc0000000001".to_string()),
                 preferred_provider: None,
                 gofile_consent_granted: false,
                 github_token: Some("tok_test"),
@@ -705,6 +738,7 @@ mod tests {
                 project: &project,
                 os: OsKind::Windows,
                 machine_name: "WIN-PC".to_string(),
+                machine_id: Some("mach_winpc0000000001".to_string()),
                 preferred_provider: None,
                 gofile_consent_granted: false,
                 github_token: Some("tok_test"),
@@ -748,6 +782,7 @@ mod tests {
                 project: &project,
                 os: OsKind::MacOs,
                 machine_name: "MACBOOK".to_string(),
+                machine_id: Some("mach_macos0000000001".to_string()),
                 preferred_provider: None,
                 gofile_consent_granted: false,
                 github_token: Some("tok_test"),
@@ -774,6 +809,7 @@ mod tests {
                 project: &project,
                 os: OsKind::MacOs,
                 machine_name: "MACBOOK".to_string(),
+                machine_id: Some("mach_macos0000000001".to_string()),
                 preferred_provider: None,
                 gofile_consent_granted: true,
                 github_token: Some("tok_test"),

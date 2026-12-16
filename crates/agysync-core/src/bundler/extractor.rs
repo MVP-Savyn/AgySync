@@ -160,6 +160,15 @@ pub fn extract_and_link_project(
     // 6. Persist `project_id <-> local_path` mapping in config.toml and rewrite Antigravity memory.
     let target_os = opts.target_os.unwrap_or_else(OsKind::current);
     let alias = upsert_project_workspace_mapping(config, &bundle.project_id, &bundle.project_name, dest_dir);
+    let synced_at = Utc::now().timestamp() + 1;
+    if let Some(ws) = config
+        .workspaces
+        .iter_mut()
+        .find(|w| w.project_id.as_deref() == Some(bundle.project_id.as_str()))
+    {
+        ws.last_synced_sha256 = Some(bundle.archive_sha256.clone());
+        ws.last_synced_at_unix_secs = Some(synced_at);
+    }
     save_config(paths, config)?;
 
     let rewritten_memory_files = rewrite_antigravity_memory_paths(&effective, config, target_os)?;
@@ -285,6 +294,8 @@ pub fn upsert_project_workspace_mapping(
         alias: alias.clone(),
         local_path: dest_dir.to_path_buf(),
         project_id: Some(project_id.to_string()),
+        last_synced_sha256: None,
+        last_synced_at_unix_secs: None,
     });
     alias
 }
@@ -381,6 +392,7 @@ mod tests {
             git_remote: None,
             source_os: "windows".to_string(),
             machine_name: "WIN11".to_string(),
+            machine_id: Some("mach_testwin11000001".to_string()),
             created_at: Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap(),
             provider: BundleProviderKind::GithubRelease,
             is_public_link: false,

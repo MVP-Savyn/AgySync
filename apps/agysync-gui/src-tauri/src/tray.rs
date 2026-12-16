@@ -187,13 +187,14 @@ fn spawn_upload_queue_monitor(app: AppHandle, companion_mode: bool) {
     std::thread::spawn(move || {
         let mut was_uploading = false;
         let mut last_signature = String::new();
+        let mut last_done_count: usize = 0;
         let started_at = Instant::now();
-        let mut tick: u64 = 0;
+        let mut last_companion_check = Instant::now();
         let mut saw_antigravity_alive = false;
 
         loop {
-            std::thread::sleep(Duration::from_secs(2));
-            tick = tick.wrapping_add(1);
+            let sleep_ms = if was_uploading { 350 } else { 1500 };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
 
             let Ok(paths) = AppPaths::detect() else {
                 continue;
@@ -237,10 +238,20 @@ fn spawn_upload_queue_monitor(app: AppHandle, companion_mode: bool) {
                 .collect::<Vec<_>>()
                 .join("|");
 
+            let done_count = queue
+                .jobs
+                .iter()
+                .filter(|j| j.status == UploadJobStatus::Done)
+                .count();
+
             if signature != last_signature {
                 last_signature = signature;
                 let _ = app.emit("agysync:queue-update", &queue);
+                if done_count > last_done_count {
+                    let _ = app.emit("agysync:refresh", ());
+                }
             }
+            last_done_count = done_count;
 
             if !active_jobs.is_empty() {
                 was_uploading = true;
@@ -315,7 +326,8 @@ fn spawn_upload_queue_monitor(app: AppHandle, companion_mode: bool) {
                     app.exit(0);
                     break;
                 }
-            } else if companion_mode && tick.is_multiple_of(4) {
+            } else if companion_mode && last_companion_check.elapsed() >= Duration::from_secs(8) {
+                last_companion_check = Instant::now();
                 // Companion lifecycle: stay alive silently in tray while Antigravity is open,
                 // keep finishing any background uploads if Antigravity closes, and exit cleanly
                 // once Antigravity is gone, uploads are done, and the user doesn't have the window open.

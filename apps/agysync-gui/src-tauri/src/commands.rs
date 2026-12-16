@@ -6,8 +6,14 @@ use agysync_core::auth::{
     DeviceCodeResponse, DevicePollResult, EnsureRepoResult, GitHubAuthClient, KeyringSecretStore,
     LoopbackOAuthServer, PkceParameters, SecretStore,
 };
-use agysync_core::bundler::{extract_and_link_project, ExtractOptions, ExtractOutcome};
-use agysync_core::config::{atomic_write_bytes, load_config, save_config, AppPaths};
+use agysync_core::bundler::{
+    extract_and_link_project, rewrite_antigravity_memory_paths, upsert_project_workspace_mapping,
+    ExtractOptions, ExtractOutcome,
+};
+use agysync_core::config::{
+    atomic_write_bytes, current_machine_name, ensure_persisted_machine_id, load_config,
+    save_config, AppPaths,
+};
 use agysync_core::doctor::run_doctor;
 use agysync_core::git_engine::{CommitSummary, GitEngine};
 use agysync_core::hooks::{are_hooks_installed, install_hooks, uninstall_hooks};
@@ -117,6 +123,8 @@ pub struct OnboardingIntegrationResult {
 #[derive(Debug, Serialize)]
 pub struct ProjectsOverview {
     pub current_os: OsKind,
+    pub current_machine_id: String,
+    pub current_machine_name: String,
     pub projects: Vec<DiscoveredProject>,
     pub remote_bundles: Vec<BundleRecord>,
     pub upload_queue: UploadQueueFile,
@@ -558,7 +566,9 @@ pub fn resolve_conflict_item(
 
 fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
     let paths = AppPaths::detect().map_err(err_str)?;
-    let cfg = load_config(&paths).map_err(err_str)?;
+    let mut cfg = load_config(&paths).map_err(err_str)?;
+    let current_machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
+    let current_machine_name = current_machine_name();
     let effective = paths.with_config_overrides(&cfg);
     let current_os = OsKind::current();
 
@@ -584,6 +594,8 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
 
     Ok(ProjectsOverview {
         current_os,
+        current_machine_id,
+        current_machine_name,
         projects,
         remote_bundles,
         upload_queue,
@@ -998,6 +1010,91 @@ pub async fn set_auto_exit_after_uploads(enabled: bool) -> Result<bool, String> 
         cfg.transfers.auto_exit_after_uploads = enabled;
         save_config(&paths, &cfg).map_err(err_str)?;
         Ok(enabled)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_local_folder(path: String) -> Result<(), String> {
+    run_blocking(move || {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("La ruta del proyecto está vacía.".to_string());
+        }
+        let candidate = PathBuf::from(trimmed);
+        let target = if candidate.is_dir() {
+            candidate
+        } else if let Some(parent) = candidate.parent().filter(|p| p.is_dir()) {
+            parent.to_path_buf()
+        } else {
+            return Err(format!("La carpeta no existe: {trimmed}"));
+        };
+
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("explorer")
+                .arg(&target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("No se pudo abrir el explorador: {e}"))?;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            Command::new("open")
+                .arg(&target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("No se pudo abrir Finder: {e}"))?;
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Command::new("xdg-open")
+                .arg(&target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("No se pudo abrir el gestor de archivos: {e}"))?;
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn remap_project_location(
+    app: AppHandle,
+    project_id: String,
+    project_name: String,
+    new_path: String,
+) -> Result<ProjectsOverview, String> {
+    run_blocking(move || {
+        let trimmed = new_path.trim();
+        if trimmed.is_empty() {
+            return Err("Debes seleccionar una carpeta válida.".to_string());
+        }
+        let target = PathBuf::from(trimmed);
+        if !target.is_dir() {
+            return Err(format!("La carpeta seleccionada no existe: {trimmed}"));
+        }
+
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let mut cfg = load_config(&paths).map_err(err_str)?;
+        let effective = paths.with_config_overrides(&cfg);
+
+        upsert_project_workspace_mapping(&mut cfg, &project_id, &project_name, &target);
+        save_config(&paths, &cfg).map_err(err_str)?;
+        let _ = rewrite_antigravity_memory_paths(&effective, &cfg, OsKind::current());
+        let _ = app.emit("agysync:refresh", ());
+
+        build_projects_overview_sync()
     })
     .await
 }

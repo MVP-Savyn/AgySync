@@ -47,6 +47,10 @@ pub struct WorkspaceMapping {
     pub local_path: PathBuf,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub last_synced_sha256: Option<String>,
+    #[serde(default)]
+    pub last_synced_at_unix_secs: Option<i64>,
 }
 
 /// Declarative synchronization scope controlling exactly what is synced to the Vault.
@@ -177,6 +181,8 @@ impl Default for TransferConfig {
 pub struct SyncConfig {
     pub schema_version: u32,
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub machine_id: Option<String>,
     pub default_projects_dir: Option<PathBuf>,
     pub paused: bool,
     pub autostart: bool,
@@ -194,6 +200,7 @@ impl Default for SyncConfig {
         Self {
             schema_version: 1,
             onboarding_completed: false,
+            machine_id: None,
             default_projects_dir: None,
             paused: false,
             autostart: false,
@@ -212,6 +219,21 @@ impl SyncConfig {
     /// Returns true if the user already completed onboarding or has a valid pre-existing setup.
     pub fn has_completed_or_valid_setup(&self, authenticated: bool) -> bool {
         self.onboarding_completed || (authenticated && self.git.remote_url.is_some())
+    }
+
+    /// Ensure this machine has a stable persistent identifier (`mach_<16hex>`).
+    /// Returns `(machine_id, was_newly_generated)`.
+    pub fn ensure_machine_id(&mut self) -> (String, bool) {
+        if let Some(existing) = self.machine_id.as_deref() {
+            let trimmed = existing.trim();
+            if !trimmed.is_empty() {
+                return (trimmed.to_string(), false);
+            }
+        }
+        let raw = uuid::Uuid::new_v4().simple().to_string();
+        let id = format!("mach_{}", &raw[..16]);
+        self.machine_id = Some(id.clone());
+        (id, true)
     }
 }
 
@@ -355,6 +377,8 @@ pub struct BundleRecord {
     pub git_remote: Option<String>,
     pub source_os: String,
     pub machine_name: String,
+    #[serde(default)]
+    pub machine_id: Option<String>,
     pub created_at: DateTime<Utc>,
     pub provider: BundleProviderKind,
     pub is_public_link: bool,
@@ -404,6 +428,8 @@ pub struct DiscoveredProject {
     pub latest_mtime_unix_secs: i64,
     pub estimated_source_bytes: u64,
     pub alias: Option<String>,
+    #[serde(default)]
+    pub synced_bundle_sha256: Option<String>,
 }
 
 /// Dirty project marker stored in `~/.agysync/dirty_projects.json`.

@@ -756,6 +756,8 @@ mod tests {
             alias: "app".to_string(),
             local_path: PathBuf::from(ws_path),
             project_id: None,
+            last_synced_sha256: None,
+            last_synced_at_unix_secs: None,
         });
         (paths, cfg, SyncState::default())
     }

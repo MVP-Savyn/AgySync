@@ -1,4 +1,6 @@
-use crate::config::{atomic_write_str, AppPaths};
+use crate::config::{
+    atomic_write_str, current_machine_name, ensure_persisted_machine_id, load_config, AppPaths,
+};
 use crate::error::{AgySyncError, Result};
 use crate::logging::append_log;
 use crate::models::{
@@ -490,9 +492,14 @@ pub fn process_upload_queue(
     };
 
     let mut summary = QueueProcessSummary::default();
-    let machine_name = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| OsKind::current().as_str().to_string());
+    let machine_name = current_machine_name();
+    let machine_id = match config.machine_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(existing) => existing.to_string(),
+        None => {
+            let mut persisted_cfg = load_config(paths).unwrap_or_else(|_| config.clone());
+            ensure_persisted_machine_id(paths, &mut persisted_cfg)
+        }
+    };
 
     loop {
         let queue = load_upload_queue(&effective)?;
@@ -514,40 +521,57 @@ pub fn process_upload_queue(
             j.updated_at = Utc::now();
         })?;
 
+        if !next_job.local_path.is_dir() {
+            summary.failed += 1;
+            let msg = format!(
+                "Project directory does not exist: {}",
+                next_job.local_path.display()
+            );
+            append_log(
+                &effective,
+                "ERROR",
+                &format!("Worker job {job_id} missing dir: {msg}"),
+            );
+            update_job_in_queue(&effective, &job_id, |j| {
+                j.status = UploadJobStatus::Failed;
+                j.last_error = Some(msg.clone());
+                j.updated_at = Utc::now();
+            })?;
+            continue;
+        }
+
         let ws_match = config
             .workspaces
             .iter()
             .find(|w| w.project_id.as_deref() == Some(next_job.project_id.as_str()));
 
-        let project = match inspect_project_dir(
-            &next_job.local_path,
-            ws_match,
-            None,
-            OsKind::current().as_str(),
-            &config.transfers.extra_bundle_excludes,
-        ) {
-            Ok(mut p) => {
-                p.project_id = next_job.project_id.clone();
-                p.name = next_job.project_name.clone();
-                p
-            }
-            Err(e) => {
-                summary.failed += 1;
-                let msg = e.to_string();
-                append_log(&effective, "ERROR", &format!("Worker job {job_id} inspect failed: {msg}"));
-                update_job_in_queue(&effective, &job_id, |j| {
-                    j.status = UploadJobStatus::Failed;
-                    j.last_error = Some(msg.clone());
-                    j.updated_at = Utc::now();
-                })?;
-                continue;
-            }
+        // Avoid a redundant full filesystem scan + `git status` right before `archive_project_streaming`
+        // walks the directory: construct lightweight project metadata directly from the queued job.
+        let is_git_repo = next_job.local_path.join(".git").exists();
+        let git_remote = if is_git_repo {
+            quick_git_remote(&next_job.local_path)
+        } else {
+            None
+        };
+        let project = DiscoveredProject {
+            project_id: next_job.project_id.clone(),
+            name: next_job.project_name.clone(),
+            local_path: next_job.local_path.clone(),
+            is_git_repo,
+            git_remote,
+            git_head_sha: None,
+            has_local_changes: true,
+            latest_mtime_unix_secs: 0,
+            estimated_source_bytes: next_job.total_bytes,
+            alias: ws_match.map(|w| w.alias.clone()),
+            synced_bundle_sha256: ws_match.and_then(|w| w.last_synced_sha256.clone()),
         };
 
         let req = PublishRequest {
             project: &project,
             os: OsKind::current(),
             machine_name: machine_name.clone(),
+            machine_id: Some(machine_id.clone()),
             preferred_provider: next_job.preferred_provider,
             gofile_consent_granted: next_job.gofile_consent_granted,
             github_token,
@@ -555,6 +579,8 @@ pub fn process_upload_queue(
         };
 
         let mut last_persisted_stage = String::new();
+        let mut last_persisted_at = Instant::now() - std::time::Duration::from_secs(1);
+        let mut last_persisted_parts = 0usize;
         let res = publish_project_bundle(
             &effective,
             config,
@@ -563,8 +589,13 @@ pub fn process_upload_queue(
             &gofile_client,
             clock,
             |stage, bytes_done, total_bytes, parts_done, total_parts| {
-                if stage != last_persisted_stage || parts_done > 0 {
+                let stage_changed = stage != last_persisted_stage;
+                let parts_changed = parts_done != last_persisted_parts;
+                let elapsed_since_write = last_persisted_at.elapsed() >= std::time::Duration::from_millis(250);
+                if stage_changed || parts_changed || elapsed_since_write {
                     last_persisted_stage = stage.to_string();
+                    last_persisted_parts = parts_done;
+                    last_persisted_at = Instant::now();
                     let elapsed = started_at.elapsed().as_secs_f64().max(0.05);
                     let speed = (bytes_done as f64 / elapsed) as u64;
                     let status = match stage {
@@ -645,6 +676,31 @@ pub fn process_upload_queue(
     let _ = lock_file.unlock();
     let _ = fs::remove_file(&lock_path);
     Ok(summary)
+}
+
+fn quick_git_remote(dir: &Path) -> Option<String> {
+    let git_cfg_path = dir.join(".git").join("config");
+    let raw = fs::read_to_string(git_cfg_path).ok()?;
+    let mut in_origin = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_origin = trimmed.eq_ignore_ascii_case(r#"[remote "origin"]"#);
+            continue;
+        }
+        if in_origin {
+            if let Some(rest) = trimmed.strip_prefix("url") {
+                let rest = rest.trim_start();
+                if let Some(val) = rest.strip_prefix('=') {
+                    let url = val.trim();
+                    if !url.is_empty() {
+                        return Some(url.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn update_job_in_queue<F>(paths: &AppPaths, job_id: &str, mut f: F) -> Result<()>

@@ -63,9 +63,10 @@ pub fn run() {
 
             tray::setup_tray(app.handle(), initial_health, companion_mode)?;
 
-            if start_minimized {
+            if !start_minimized {
                 if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
+                    let _ = window.show();
+                    let _ = window.set_focus();
                 }
             }
 
@@ -107,6 +108,8 @@ pub fn run() {
             commands::restore_bundle_from_local_file,
             commands::set_auto_exit_after_uploads,
             commands::set_default_projects_dir,
+            commands::open_local_folder,
+            commands::remap_project_location,
             commands::start_onboarding_github_login,
             commands::cancel_onboarding_github_login,
             commands::poll_onboarding_device_auth,

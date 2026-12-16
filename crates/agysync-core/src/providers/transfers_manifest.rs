@@ -46,19 +46,16 @@ pub fn commit_and_push_bundle_record(
     let _vault_lock = SyncLock::acquire_with_timeout(&effective, Duration::from_secs(30))?;
 
     let git = GitEngine::new(&effective.vault_dir);
-    git.ensure_initialized(&config.git.branch, config.git.remote_url.as_deref())?;
-    if config.git.remote_url.is_some() {
-        let _ = git.pull_rebase(
-            &config.git.branch,
-            OsKind::current().as_str(),
-            &SystemClock,
-            token,
-        );
+    // Fast-path: skip repeated `git config` / `git remote` setup spawns when Vault repo is already ready.
+    let needs_init = !git.is_repo()
+        || (config.git.remote_url.is_some() && git.get_remote_url().is_none());
+    if needs_init {
+        git.ensure_initialized(&config.git.branch, config.git.remote_url.as_deref())?;
     }
 
     let mut manifest = load_transfers_manifest(&effective)?;
     let key = BundleRecord::retention_key(&new_bundle.project_id, &new_bundle.source_os);
-    let previous = manifest.bundles.insert(key.clone(), new_bundle.clone());
+    let mut previous = manifest.bundles.insert(key.clone(), new_bundle.clone());
 
     save_transfers_manifest(&effective, &manifest)?;
 
@@ -68,6 +65,8 @@ pub fn commit_and_push_bundle_record(
     );
     git.commit_all(&msg)?;
 
+    // Optimistic single-roundtrip push first (avoids an unnecessary `git fetch` on every upload).
+    // Only fall back to `pull_rebase` + re-merge + retry if the remote moved ahead concurrently.
     match git.push(&config.git.branch, token)? {
         PushOutcome::Pushed => Ok(previous),
         PushOutcome::NoRemote if allow_local_only => Ok(previous),
@@ -75,13 +74,26 @@ pub fn commit_and_push_bundle_record(
             "Vault has no Git remote configured; cannot confirm transfers.json push".to_string(),
         )),
         PushOutcome::OfflineOrFailed(first_reason) => {
-            // Retry once after pull-rebase in case another machine or worker pushed concurrently.
             let _ = git.pull_rebase(
                 &config.git.branch,
                 OsKind::current().as_str(),
                 &SystemClock,
                 token,
             );
+            // Re-verify our bundle entry survived rebase recovery (e.g. if another PC edited
+            // `transfers.json` concurrently and rebase reset to `origin/<branch>`).
+            let mut merged = load_transfers_manifest(&effective)?;
+            let needs_recommit = merged.bundles.get(&key) != Some(&new_bundle);
+            if needs_recommit {
+                if let Some(prev_remote) = merged.bundles.insert(key.clone(), new_bundle.clone()) {
+                    if prev_remote.archive_sha256 != new_bundle.archive_sha256 {
+                        previous = Some(prev_remote);
+                    }
+                }
+                save_transfers_manifest(&effective, &merged)?;
+                git.commit_all(&msg)?;
+            }
+
             match git.push(&config.git.branch, token)? {
                 PushOutcome::Pushed => Ok(previous),
                 PushOutcome::NoRemote if allow_local_only => Ok(previous),

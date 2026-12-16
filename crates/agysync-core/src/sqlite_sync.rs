@@ -407,6 +407,8 @@ mod tests {
             alias: "sync".to_string(),
             local_path: PathBuf::from(r"D:\PROJECTS\AntigravitySYNC"),
             project_id: None,
+            last_synced_sha256: None,
+            last_synced_at_unix_secs: None,
         });
 
         let mut paths_lin = AppPaths::from_roots(
@@ -420,6 +422,8 @@ mod tests {
             alias: "sync".to_string(),
             local_path: PathBuf::from("/home/t0xic/dev/AntigravitySYNC"),
             project_id: None,
+            last_synced_sha256: None,
+            last_synced_at_unix_secs: None,
         });
 
         // Keep an active WAL writer open on Windows DB while taking backup snapshot!

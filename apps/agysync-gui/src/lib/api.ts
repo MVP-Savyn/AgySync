@@ -26,6 +26,8 @@ export interface WorkspaceMapping {
   alias: string;
   local_path: string;
   project_id?: string | null;
+  last_synced_sha256?: string | null;
+  last_synced_at_unix_secs?: number | null;
 }
 
 export interface SyncScopeConfig {
@@ -74,6 +76,7 @@ export interface TransferConfig {
 export interface SyncConfig {
   schema_version: number;
   onboarding_completed: boolean;
+  machine_id?: string | null;
   default_projects_dir: string | null;
   paused: boolean;
   autostart: boolean;
@@ -137,6 +140,7 @@ export interface BundleRecord {
   git_remote: string | null;
   source_os: OsKind;
   machine_name: string;
+  machine_id?: string | null;
   created_at: string;
   provider: BundleProviderKind;
   is_public_link: boolean;
@@ -158,6 +162,7 @@ export interface DiscoveredProject {
   latest_mtime_unix_secs: number;
   estimated_source_bytes: number;
   alias: string | null;
+  synced_bundle_sha256?: string | null;
 }
 
 export interface UploadJob {
@@ -186,6 +191,8 @@ export interface UploadQueueFile {
 
 export interface ProjectsOverview {
   current_os: OsKind;
+  current_machine_id: string;
+  current_machine_name: string;
   projects: DiscoveredProject[];
   remote_bundles: BundleRecord[];
   upload_queue: UploadQueueFile;
@@ -387,6 +394,18 @@ export const api = {
     invoke<boolean>("retry_upload_job_cmd", { jobId, gofileConsentGranted }),
   setDefaultProjectsDir: (dir: string) =>
     invoke<string>("set_default_projects_dir", { dir }),
+  openLocalFolder: (path: string) =>
+    invoke<void>("open_local_folder", { path }),
+  remapProjectLocation: (
+    projectId: string,
+    projectName: string,
+    newPath: string
+  ) =>
+    invoke<ProjectsOverview>("remap_project_location", {
+      projectId,
+      projectName,
+      newPath,
+    }),
   downloadAndRestoreBundle: (
     projectId: string,
     sourceOs: OsKind,

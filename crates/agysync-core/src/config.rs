@@ -188,6 +188,25 @@ pub fn save_config(paths: &AppPaths, config: &SyncConfig) -> Result<()> {
     atomic_write_str(&paths.config_file, &serialized)
 }
 
+/// Return a human-readable hostname for the current computer.
+pub fn current_machine_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::models::OsKind::current().as_str().to_string())
+}
+
+/// Ensure `config.machine_id` is initialized and persisted to `config.toml` if newly generated.
+pub fn ensure_persisted_machine_id(paths: &AppPaths, config: &mut SyncConfig) -> String {
+    let (id, created) = config.ensure_machine_id();
+    if created {
+        let _ = save_config(paths, config);
+    }
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +231,8 @@ mod tests {
             alias: "projects".to_string(),
             local_path: PathBuf::from(r"D:\PROJECTS"),
             project_id: None,
+            last_synced_sha256: None,
+            last_synced_at_unix_secs: None,
         });
 
         save_config(&paths, &cfg).unwrap();
