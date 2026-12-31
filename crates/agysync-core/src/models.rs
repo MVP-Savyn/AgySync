@@ -3,6 +3,39 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+/// Isolated sync session target: Antigravity (`main` branch) or OpenCode (`OpenSync` branch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+pub enum AppSessionKind {
+    #[default]
+    #[serde(rename = "antigravity")]
+    Antigravity,
+    #[serde(rename = "opencode", alias = "open_code")]
+    OpenCode,
+}
+
+impl AppSessionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    pub fn release_prefix(self) -> &'static str {
+        match self {
+            Self::Antigravity => "bundle",
+            Self::OpenCode => "opensync-bundle",
+        }
+    }
+}
+
 /// Operating system target used for deterministic path translation and metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -175,6 +208,31 @@ impl Default for TransferConfig {
     }
 }
 
+/// OpenCode synchronization settings targeting the isolated `OpenSync` branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenCodeConfig {
+    pub enabled: bool,
+    pub branch: String,
+    pub config_dir_override: Option<PathBuf>,
+    pub data_dir_override: Option<PathBuf>,
+    pub sync_config: bool,
+    pub sync_sessions_db: bool,
+}
+
+impl Default for OpenCodeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            branch: "OpenSync".to_string(),
+            config_dir_override: None,
+            data_dir_override: None,
+            sync_config: true,
+            sync_sessions_db: true,
+        }
+    }
+}
+
 /// Root configuration persisted at `~/.agysync/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -197,6 +255,7 @@ pub struct SyncConfig {
     pub git: GitConfig,
     pub auth: AuthConfig,
     pub transfers: TransferConfig,
+    pub opencode: OpenCodeConfig,
 }
 
 impl Default for SyncConfig {
@@ -217,11 +276,19 @@ impl Default for SyncConfig {
             git: GitConfig::default(),
             auth: AuthConfig::default(),
             transfers: TransferConfig::default(),
+            opencode: OpenCodeConfig::default(),
         }
     }
 }
 
 impl SyncConfig {
+    /// Return the Git branch associated with the given sync session (`main` or `OpenSync`).
+    pub fn branch_for(&self, session: AppSessionKind) -> &str {
+        match session {
+            AppSessionKind::Antigravity => &self.git.branch,
+            AppSessionKind::OpenCode => &self.opencode.branch,
+        }
+    }
     /// Returns true if the user already completed onboarding or has a valid pre-existing setup.
     pub fn has_completed_or_valid_setup(&self, authenticated: bool) -> bool {
         self.onboarding_completed || (authenticated && self.git.remote_url.is_some())
@@ -528,6 +595,8 @@ impl UploadJobStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadJob {
     pub job_id: String,
+    #[serde(default)]
+    pub session: AppSessionKind,
     pub project_id: String,
     pub project_name: String,
     pub local_path: PathBuf,

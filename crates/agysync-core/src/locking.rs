@@ -1,7 +1,7 @@
 use crate::config::AppPaths;
 use crate::error::{AgySyncError, Result};
 use fs2::FileExt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::thread;
@@ -62,8 +62,9 @@ impl SyncLock {
 
 impl Drop for SyncLock {
     fn drop(&mut self) {
+        // Never unlink the lockfile on drop: unlinking allows a second process to lock the
+        // orphaned inode while a third creates and locks a brand-new inode at the same path.
         let _ = self.file.unlock();
-        let _ = fs::remove_file(&self.path);
     }
 }
 

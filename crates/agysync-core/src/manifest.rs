@@ -2,9 +2,12 @@ use crate::config::{atomic_write_str, AppPaths};
 use crate::error::{AgySyncError, Result};
 use crate::models::{ManifestEntry, SyncState};
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
+
+const SHA256_STREAM_BUF_BYTES: usize = 256 * 1024;
 
 /// Compute lowercase hex SHA-256 digest of a byte slice.
 pub fn sha256_bytes(bytes: &[u8]) -> String {
@@ -13,10 +16,22 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Compute lowercase hex SHA-256 digest of a file on disk.
+/// Compute lowercase hex SHA-256 digest of a file on disk using streaming I/O (safe for multi-GB bundles).
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).map_err(|e| AgySyncError::io_path(path, e))?;
-    Ok(sha256_bytes(&bytes))
+    let file = File::open(path).map_err(|e| AgySyncError::io_path(path, e))?;
+    let mut reader = BufReader::with_capacity(SHA256_STREAM_BUF_BYTES, file);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; SHA256_STREAM_BUF_BYTES];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| AgySyncError::io_path(path, e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Build a `ManifestEntry` from canonical bytes and a unix timestamp.

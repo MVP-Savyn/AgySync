@@ -127,6 +127,17 @@ pub fn discover_projects(
         }
     }
 
+    inspect_candidate_dirs(candidate_paths, config, transfers, opts)
+}
+
+/// Inspect a set of candidate project directories in parallel, deduplicate by stable `project_id`,
+/// and sort by local modifications then name. Shared between Antigravity and OpenCode discovery.
+pub(crate) fn inspect_candidate_dirs(
+    candidate_paths: BTreeSet<PathBuf>,
+    config: &SyncConfig,
+    transfers: Option<&TransfersManifest>,
+    opts: &ProjectDiscoveryOptions,
+) -> Result<Vec<DiscoveredProject>> {
     let current_os = opts
         .current_os
         .as_deref()
@@ -556,10 +567,12 @@ fn climb_to_project_root(path: &Path, effective: &AppPaths) -> Option<PathBuf> {
     None
 }
 
-fn is_reasonable_project_dir(dir: &Path, effective: &AppPaths) -> bool {
+pub(crate) fn is_reasonable_project_dir(dir: &Path, effective: &AppPaths) -> bool {
     if dir == effective.home_dir
         || dir.starts_with(&effective.gemini_dir)
         || dir.starts_with(&effective.agysync_dir)
+        || dir.starts_with(&effective.opencode_config_dir)
+        || dir.starts_with(&effective.opencode_data_dir)
     {
         return false;
     }
@@ -622,8 +635,15 @@ fn is_reasonable_project_dir(dir: &Path, effective: &AppPaths) -> bool {
         }
     }
 
+    let home_norm = effective
+        .home_dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let check_temp_block = !home_norm.contains("/appdata/local/temp");
+
     // Also block user AppData/Temp/Library cache paths
-    !(norm.contains("/appdata/local/temp")
+    !((check_temp_block && norm.contains("/appdata/local/temp"))
         || norm.contains("/appdata/roaming/microsoft")
         || norm.ends_with("/appdata")
         || norm.ends_with("/appdata/local")
@@ -632,7 +652,7 @@ fn is_reasonable_project_dir(dir: &Path, effective: &AppPaths) -> bool {
         || norm.contains("/library/caches"))
 }
 
-fn looks_like_project_root(dir: &Path) -> bool {
+pub(crate) fn looks_like_project_root(dir: &Path) -> bool {
     const MARKERS: &[&str] = &[
         ".git",
         "Cargo.toml",
@@ -667,7 +687,7 @@ fn looks_like_project_root(dir: &Path) -> bool {
     false
 }
 
-fn normalize_existing_dir(p: &Path) -> PathBuf {
+pub(crate) fn normalize_existing_dir(p: &Path) -> PathBuf {
     fs::canonicalize(p)
         .map(strip_windows_verbatim_prefix)
         .unwrap_or_else(|_| p.to_path_buf())

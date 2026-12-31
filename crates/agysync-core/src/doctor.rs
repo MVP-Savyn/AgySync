@@ -1,8 +1,29 @@
-use crate::config::{load_config, AppPaths};
+use crate::config::{load_config, redact_sensitive_text, AppPaths};
 use crate::git_engine::GitEngine;
 use crate::hooks::are_hooks_installed;
 use crate::manifest::load_state;
 use crate::models::{DoctorCheck, DoctorReport};
+use std::path::Path;
+
+pub fn is_vault_isolated(vault_dir: &Path, gemini_dir: &Path) -> bool {
+    let vault_norm = std::fs::canonicalize(vault_dir).unwrap_or_else(|_| vault_dir.to_path_buf());
+    let gemini_norm =
+        std::fs::canonicalize(gemini_dir).unwrap_or_else(|_| gemini_dir.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        let v = vault_norm.to_string_lossy().to_ascii_lowercase();
+        let g = gemini_norm
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        !(v == g || v.starts_with(&format!("{g}\\")) || v.starts_with(&format!("{g}/")))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        !vault_norm.starts_with(&gemini_norm)
+    }
+}
 
 /// Inspect the local environment, Vault integrity, Git availability, hooks, and sync state.
 pub fn run_doctor(paths: &AppPaths) -> DoctorReport {
@@ -60,7 +81,7 @@ pub fn run_doctor(paths: &AppPaths) -> DoctorReport {
     });
 
     // 4. Vault isolation invariant (Vault must NOT live inside ~/.gemini/)
-    let vault_isolated = !effective.vault_dir.starts_with(&effective.gemini_dir);
+    let vault_isolated = is_vault_isolated(&effective.vault_dir, &effective.gemini_dir);
     checks.push(DoctorCheck {
         name: "vault_isolation".to_string(),
         ok: vault_isolated,
@@ -79,7 +100,7 @@ pub fn run_doctor(paths: &AppPaths) -> DoctorReport {
         name: "vault_git_repo".to_string(),
         ok: repo_ok,
         detail: match (repo_ok, remote) {
-            (true, Some(r)) => format!("Initialized (origin: {r})"),
+            (true, Some(r)) => format!("Initialized (origin: {})", redact_sensitive_text(&r)),
             (true, None) => "Initialized locally (no remote configured yet)".to_string(),
             (false, _) => "Vault Git repository not initialized yet".to_string(),
         },

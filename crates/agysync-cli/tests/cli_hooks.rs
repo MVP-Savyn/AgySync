@@ -15,7 +15,8 @@ fn cli_cmd(tmp: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agysync-cli"));
     cmd.env("AGYSYNC_HOME", tmp.path().join("home"))
         .env("AGYSYNC_GEMINI_DIR", tmp.path().join("home/.gemini"))
-        .env("AGYSYNC_DIR", tmp.path().join("home/.agysync"));
+        .env("AGYSYNC_DIR", tmp.path().join("home/.agysync"))
+        .env("AGYSYNC_NO_COMPANION_GUI", "1");
     cmd
 }
 

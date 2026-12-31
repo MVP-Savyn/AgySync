@@ -1,6 +1,8 @@
 use crate::config::{
     atomic_write_str, effective_machine_name, ensure_persisted_machine_id, load_config, AppPaths,
 };
+#[cfg(target_os = "windows")]
+use crate::config::CREATE_NO_WINDOW;
 use crate::error::{AgySyncError, Result};
 use crate::logging::append_log;
 use crate::models::{
@@ -64,7 +66,60 @@ fn is_job_canceled(paths: &AppPaths, job_id: &str) -> bool {
 use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
-const DETACHED_WORKER_FLAGS: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
+const DETACHED_WORKER_FLAGS: u32 = 0x0000_0008 | 0x0000_0200 | CREATE_NO_WINDOW;
+
+fn with_queue_file_lock<T, F>(paths: &AppPaths, f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    let _in_proc = queue_file_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    paths.ensure_agysync_dir()?;
+    let lock_name = match paths.session {
+        crate::models::AppSessionKind::Antigravity => "upload_queue.lock",
+        crate::models::AppSessionKind::OpenCode => "opencode_upload_queue.lock",
+    };
+    let lock_path = paths.agysync_dir.join(lock_name);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| AgySyncError::io_path(&lock_path, e))?;
+    lock_file
+        .lock_exclusive()
+        .map_err(|e| AgySyncError::io_path(&lock_path, e))?;
+    let res = f();
+    let _ = lock_file.unlock();
+    res
+}
+
+fn with_dirty_file_lock<T, F>(paths: &AppPaths, f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    paths.ensure_agysync_dir()?;
+    let lock_name = match paths.session {
+        crate::models::AppSessionKind::Antigravity => "dirty_projects.lock",
+        crate::models::AppSessionKind::OpenCode => "opencode_dirty_projects.lock",
+    };
+    let lock_path = paths.agysync_dir.join(lock_name);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| AgySyncError::io_path(&lock_path, e))?;
+    lock_file
+        .lock_exclusive()
+        .map_err(|e| AgySyncError::io_path(&lock_path, e))?;
+    let res = f();
+    let _ = lock_file.unlock();
+    res
+}
 
 /// Optional endpoint overrides (used in tests or custom enterprise setups).
 #[derive(Debug, Clone, Default)]
@@ -78,23 +133,31 @@ pub struct WorkerEndpoints {
 
 impl WorkerEndpoints {
     /// Read optional testing overrides from environment variables (`AGYSYNC_TEST_*`).
+    /// Disabled in release builds so untrusted env vars cannot redirect GitHub bearer tokens.
     pub fn from_env() -> Self {
-        Self {
-            github_api_base: std::env::var("AGYSYNC_TEST_GITHUB_API")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            github_upload_base: std::env::var("AGYSYNC_TEST_GITHUB_UPLOAD")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            gofile_api_base: std::env::var("AGYSYNC_TEST_GOFILE_API")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            gofile_upload_url: std::env::var("AGYSYNC_TEST_GOFILE_UPLOAD")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            allow_local_only_vault: std::env::var("AGYSYNC_TEST_LOCAL_ONLY_VAULT")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+        #[cfg(any(test, debug_assertions))]
+        {
+            Self {
+                github_api_base: std::env::var("AGYSYNC_TEST_GITHUB_API")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+                github_upload_base: std::env::var("AGYSYNC_TEST_GITHUB_UPLOAD")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+                gofile_api_base: std::env::var("AGYSYNC_TEST_GOFILE_API")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+                gofile_upload_url: std::env::var("AGYSYNC_TEST_GOFILE_UPLOAD")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+                allow_local_only_vault: std::env::var("AGYSYNC_TEST_LOCAL_ONLY_VAULT")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false),
+            }
+        }
+        #[cfg(not(any(test, debug_assertions)))]
+        {
+            Self::default()
         }
     }
 }
@@ -144,6 +207,8 @@ pub fn mark_project_dirty(
     if project_dir == effective.home_dir
         || project_dir.starts_with(&effective.gemini_dir)
         || project_dir.starts_with(&effective.agysync_dir)
+        || project_dir.starts_with(&effective.opencode_config_dir)
+        || project_dir.starts_with(&effective.opencode_data_dir)
     {
         return Ok(None);
     }
@@ -166,16 +231,18 @@ pub fn mark_project_dirty(
         &config.transfers.extra_bundle_excludes,
     )?;
 
-    let mut dirty = load_dirty_projects(&effective)?;
-    dirty.schema_version = 1;
     let entry = DirtyProjectEntry {
         project_id: project.project_id.clone(),
         project_name: project.name,
         local_path: project.local_path,
         marked_at: Utc::now(),
     };
-    dirty.projects.insert(project.project_id, entry.clone());
-    save_dirty_projects(&effective, &dirty)?;
+    with_dirty_file_lock(&effective, || {
+        let mut dirty = load_dirty_projects(&effective)?;
+        dirty.schema_version = 1;
+        dirty.projects.insert(project.project_id, entry.clone());
+        save_dirty_projects(&effective, &dirty)
+    })?;
     Ok(Some(entry))
 }
 
@@ -238,17 +305,11 @@ fn save_upload_queue_unlocked(paths: &AppPaths, queue: &UploadQueueFile) -> Resu
 }
 
 pub fn load_upload_queue(paths: &AppPaths) -> Result<UploadQueueFile> {
-    let _guard = queue_file_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    load_upload_queue_unlocked(paths)
+    with_queue_file_lock(paths, || load_upload_queue_unlocked(paths))
 }
 
 pub fn save_upload_queue(paths: &AppPaths, queue: &UploadQueueFile) -> Result<()> {
-    let _guard = queue_file_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    save_upload_queue_unlocked(paths, queue)
+    with_queue_file_lock(paths, || save_upload_queue_unlocked(paths, queue))
 }
 
 pub fn is_job_active(status: UploadJobStatus) -> bool {
@@ -275,7 +336,8 @@ pub fn is_worker_running(paths: &AppPaths) -> bool {
         return false;
     }
     let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
-        return false;
+        // Treat unreadable/locked open errors conservatively as busy to avoid duplicate workers.
+        return true;
     };
     match file.try_lock_exclusive() {
         Ok(()) => {
@@ -292,29 +354,31 @@ pub fn recover_orphaned_jobs(paths: &AppPaths) -> Result<usize> {
     if is_worker_running(paths) {
         return Ok(0);
     }
-    let mut queue = load_upload_queue(paths)?;
-    let mut recovered = 0usize;
-    let now = Utc::now();
-    for job in &mut queue.jobs {
-        if matches!(
-            job.status,
-            UploadJobStatus::Compressing
-                | UploadJobStatus::Uploading
-                | UploadJobStatus::Verifying
-                | UploadJobStatus::CleaningOld
-        ) {
-            job.status = UploadJobStatus::Pending;
-            job.bytes_processed = 0;
-            job.parts_uploaded = 0;
-            job.speed_bytes_per_sec = 0;
-            job.updated_at = now;
-            recovered += 1;
+    with_queue_file_lock(paths, || {
+        let mut queue = load_upload_queue_unlocked(paths)?;
+        let mut recovered = 0usize;
+        let now = Utc::now();
+        for job in &mut queue.jobs {
+            if matches!(
+                job.status,
+                UploadJobStatus::Compressing
+                    | UploadJobStatus::Uploading
+                    | UploadJobStatus::Verifying
+                    | UploadJobStatus::CleaningOld
+            ) {
+                job.status = UploadJobStatus::Pending;
+                job.bytes_processed = 0;
+                job.parts_uploaded = 0;
+                job.speed_bytes_per_sec = 0;
+                job.updated_at = now;
+                recovered += 1;
+            }
         }
-    }
-    if recovered > 0 {
-        save_upload_queue(paths, &queue)?;
-    }
-    Ok(recovered)
+        if recovered > 0 {
+            save_upload_queue_unlocked(paths, &queue)?;
+        }
+        Ok(recovered)
+    })
 }
 
 /// Add a project upload job to `~/.agysync/upload_queue.json`, deduplicating any existing
@@ -325,83 +389,92 @@ pub fn enqueue_project_upload(
     preferred_provider: Option<BundleProviderKind>,
     gofile_consent_granted: bool,
 ) -> Result<UploadJob> {
-    let mut queue = load_upload_queue(paths)?;
-    if let Some(existing) = queue
-        .jobs
-        .iter_mut()
-        .find(|j| j.project_id == project.project_id && is_job_active(j.status))
-    {
-        if gofile_consent_granted {
-            existing.gofile_consent_granted = true;
-        }
-        if preferred_provider.is_some() {
-            existing.preferred_provider = preferred_provider;
-        }
-        let cloned = existing.clone();
-        save_upload_queue(paths, &queue)?;
-        return Ok(cloned);
-    }
-
-    // Prune superseded finished/failed/canceled jobs for this same project so the queue stays clean.
-    queue.jobs.retain(|j| {
-        j.project_id != project.project_id
-            || is_job_active(j.status)
-            || j.status == UploadJobStatus::AwaitingGofileConsent
-    });
-
-    let now = Utc::now();
-    let job = UploadJob {
-        job_id: Uuid::new_v4().simple().to_string()[..12].to_string(),
-        project_id: project.project_id.clone(),
-        project_name: project.name.clone(),
-        local_path: project.local_path.clone(),
-        status: UploadJobStatus::Pending,
-        preferred_provider,
-        gofile_consent_granted,
-        total_bytes: project.estimated_source_bytes,
-        bytes_processed: 0,
-        total_parts: 0,
-        parts_uploaded: 0,
-        speed_bytes_per_sec: 0,
-        retries: 0,
-        created_at: now,
-        updated_at: now,
-        last_error: None,
-    };
-    queue.jobs.push(job.clone());
-    // Trim old completed history beyond last 50 jobs so file stays tiny.
-    if queue.jobs.len() > 50 {
-        let mut active: Vec<UploadJob> = queue
+    with_queue_file_lock(paths, || {
+        let mut queue = load_upload_queue_unlocked(paths)?;
+        if let Some(existing) = queue
             .jobs
-            .iter()
-            .filter(|j| is_job_active(j.status) || j.status == UploadJobStatus::AwaitingGofileConsent)
-            .cloned()
-            .collect();
-        let mut finished: Vec<UploadJob> = queue
-            .jobs
-            .iter()
-            .filter(|j| !is_job_active(j.status) && j.status != UploadJobStatus::AwaitingGofileConsent)
-            .cloned()
-            .collect();
-        if finished.len() > 30 {
-            finished = finished.split_off(finished.len() - 30);
+            .iter_mut()
+            .find(|j| j.project_id == project.project_id && is_job_active(j.status))
+        {
+            clear_job_canceled_in_memory(&existing.job_id);
+            if gofile_consent_granted {
+                existing.gofile_consent_granted = true;
+            }
+            if preferred_provider.is_some() {
+                existing.preferred_provider = preferred_provider;
+            }
+            let cloned = existing.clone();
+            save_upload_queue_unlocked(paths, &queue)?;
+            return Ok(cloned);
         }
-        active.extend(finished);
-        queue.jobs = active;
-    }
 
-    save_upload_queue(paths, &queue)?;
-    Ok(job)
+        // Prune superseded finished/failed/canceled jobs for this same project so the queue stays clean.
+        queue.jobs.retain(|j| {
+            j.project_id != project.project_id
+                || is_job_active(j.status)
+                || j.status == UploadJobStatus::AwaitingGofileConsent
+        });
+
+        let now = Utc::now();
+        let job = UploadJob {
+            job_id: Uuid::new_v4().simple().to_string()[..12].to_string(),
+            session: paths.session,
+            project_id: project.project_id.clone(),
+            project_name: project.name.clone(),
+            local_path: project.local_path.clone(),
+            status: UploadJobStatus::Pending,
+            preferred_provider,
+            gofile_consent_granted,
+            total_bytes: project.estimated_source_bytes,
+            bytes_processed: 0,
+            total_parts: 0,
+            parts_uploaded: 0,
+            speed_bytes_per_sec: 0,
+            retries: 0,
+            created_at: now,
+            updated_at: now,
+            last_error: None,
+        };
+        queue.jobs.push(job.clone());
+        // Trim old completed history beyond last 50 jobs so file stays tiny.
+        if queue.jobs.len() > 50 {
+            let mut active: Vec<UploadJob> = queue
+                .jobs
+                .iter()
+                .filter(|j| {
+                    is_job_active(j.status) || j.status == UploadJobStatus::AwaitingGofileConsent
+                })
+                .cloned()
+                .collect();
+            let mut finished: Vec<UploadJob> = queue
+                .jobs
+                .iter()
+                .filter(|j| {
+                    !is_job_active(j.status) && j.status != UploadJobStatus::AwaitingGofileConsent
+                })
+                .cloned()
+                .collect();
+            if finished.len() > 30 {
+                finished = finished.split_off(finished.len() - 30);
+            }
+            active.extend(finished);
+            queue.jobs = active;
+        }
+
+        save_upload_queue_unlocked(paths, &queue)?;
+        Ok(job)
+    })
 }
 
-/// Move all projects recorded in `dirty_projects.json` into `upload_queue.json`.
+/// Move all projects recorded in `dirty_projects.json` into `upload_queue.json`, removing only
+/// entries that were actually enqueued so concurrent Stop-hook marks are never lost.
 pub fn enqueue_all_dirty_projects(
     paths: &AppPaths,
     config: &SyncConfig,
 ) -> Result<Vec<UploadJob>> {
     let effective = paths.with_config_overrides(config);
-    let dirty = load_dirty_projects(&effective)?;
-    if dirty.projects.is_empty() {
+    let snapshot = with_dirty_file_lock(&effective, || load_dirty_projects(&effective))?;
+    if snapshot.projects.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -412,7 +485,8 @@ pub fn enqueue_all_dirty_projects(
     };
 
     let mut enqueued = Vec::new();
-    for entry in dirty.projects.values() {
+    let mut processed_ids = Vec::new();
+    for entry in snapshot.projects.values() {
         if !entry.local_path.is_dir() {
             continue;
         }
@@ -428,126 +502,141 @@ pub fn enqueue_all_dirty_projects(
             &opts.extra_excludes,
         ) {
             if let Ok(job) = enqueue_project_upload(&effective, &proj, None, false) {
+                processed_ids.push(entry.project_id.clone());
                 enqueued.push(job);
             }
         }
     }
 
-    // Clear dirty markers once safely persisted into upload_queue.json.
-    save_dirty_projects(
-        &effective,
-        &DirtyProjectsFile {
-            schema_version: 1,
-            ..Default::default()
-        },
-    )?;
+    if !processed_ids.is_empty() {
+        let _ = with_dirty_file_lock(&effective, || {
+            let mut latest = load_dirty_projects(&effective)?;
+            latest.schema_version = 1;
+            for pid in &processed_ids {
+                let keep_newer = match (latest.projects.get(pid), snapshot.projects.get(pid)) {
+                    (Some(cur), Some(old)) => cur.marked_at > old.marked_at,
+                    _ => false,
+                };
+                if !keep_newer {
+                    latest.projects.remove(pid);
+                }
+            }
+            save_dirty_projects(&effective, &latest)
+        });
+    }
 
     Ok(enqueued)
 }
 
 pub fn cancel_upload_job(paths: &AppPaths, job_id: &str) -> Result<bool> {
     mark_job_canceled_in_memory(job_id);
-    let _guard = queue_file_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut queue = load_upload_queue_unlocked(paths)?;
-    let mut changed = false;
-    for job in &mut queue.jobs {
-        if job.job_id == job_id
-            && matches!(
-                job.status,
-                UploadJobStatus::Pending
-                    | UploadJobStatus::Compressing
-                    | UploadJobStatus::Uploading
-                    | UploadJobStatus::Verifying
-                    | UploadJobStatus::CleaningOld
-                    | UploadJobStatus::AwaitingGofileConsent
-                    | UploadJobStatus::Failed
-            )
-        {
-            job.status = UploadJobStatus::Canceled;
-            job.speed_bytes_per_sec = 0;
-            job.updated_at = Utc::now();
-            changed = true;
+    with_queue_file_lock(paths, || {
+        let mut queue = load_upload_queue_unlocked(paths)?;
+        let mut changed = false;
+        for job in &mut queue.jobs {
+            if job.job_id == job_id
+                && matches!(
+                    job.status,
+                    UploadJobStatus::Pending
+                        | UploadJobStatus::Compressing
+                        | UploadJobStatus::Uploading
+                        | UploadJobStatus::Verifying
+                        | UploadJobStatus::CleaningOld
+                        | UploadJobStatus::AwaitingGofileConsent
+                        | UploadJobStatus::Failed
+                )
+            {
+                job.status = UploadJobStatus::Canceled;
+                job.speed_bytes_per_sec = 0;
+                job.updated_at = Utc::now();
+                changed = true;
+            }
         }
-    }
-    if changed {
-        save_upload_queue_unlocked(paths, &queue)?;
-    }
-    Ok(changed)
+        if changed {
+            save_upload_queue_unlocked(paths, &queue)?;
+        }
+        Ok(changed)
+    })
 }
 
 /// Atomically cancel ALL active or awaiting upload jobs in a single locked write.
 pub fn cancel_all_active_uploads(paths: &AppPaths) -> Result<usize> {
-    let _guard = queue_file_lock()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut queue = load_upload_queue_unlocked(paths)?;
-    let mut count = 0usize;
-    let now = Utc::now();
-    for job in &mut queue.jobs {
-        if is_job_active(job.status) || job.status == UploadJobStatus::AwaitingGofileConsent {
-            mark_job_canceled_in_memory(&job.job_id);
-            job.status = UploadJobStatus::Canceled;
-            job.speed_bytes_per_sec = 0;
-            job.updated_at = now;
-            count += 1;
+    with_queue_file_lock(paths, || {
+        let mut queue = load_upload_queue_unlocked(paths)?;
+        let mut count = 0usize;
+        let now = Utc::now();
+        for job in &mut queue.jobs {
+            if is_job_active(job.status) || job.status == UploadJobStatus::AwaitingGofileConsent {
+                mark_job_canceled_in_memory(&job.job_id);
+                job.status = UploadJobStatus::Canceled;
+                job.speed_bytes_per_sec = 0;
+                job.updated_at = now;
+                count += 1;
+            }
         }
-    }
-    if count > 0 {
-        save_upload_queue_unlocked(paths, &queue)?;
-    }
-    Ok(count)
+        if count > 0 {
+            save_upload_queue_unlocked(paths, &queue)?;
+        }
+        Ok(count)
+    })
 }
 
 /// Remove a non-active job (Failed / Canceled / Done) from `upload_queue.json`.
 pub fn dismiss_upload_job(paths: &AppPaths, job_id: &str) -> Result<bool> {
-    let mut queue = load_upload_queue(paths)?;
-    let before = queue.jobs.len();
-    queue
-        .jobs
-        .retain(|j| !(j.job_id == job_id && !j.status.is_active()));
-    let changed = queue.jobs.len() != before;
-    if changed {
-        save_upload_queue(paths, &queue)?;
-    }
-    Ok(changed)
+    with_queue_file_lock(paths, || {
+        let mut queue = load_upload_queue_unlocked(paths)?;
+        let before = queue.jobs.len();
+        queue
+            .jobs
+            .retain(|j| !(j.job_id == job_id && !j.status.is_active()));
+        let changed = queue.jobs.len() != before;
+        if changed {
+            save_upload_queue_unlocked(paths, &queue)?;
+        }
+        Ok(changed)
+    })
 }
 
 pub fn retry_upload_job(paths: &AppPaths, job_id: &str) -> Result<bool> {
-    let mut queue = load_upload_queue(paths)?;
-    let mut changed = false;
-    for job in &mut queue.jobs {
-        if job.job_id == job_id {
-            job.status = UploadJobStatus::Pending;
-            job.last_error = None;
-            job.updated_at = Utc::now();
-            changed = true;
+    clear_job_canceled_in_memory(job_id);
+    with_queue_file_lock(paths, || {
+        let mut queue = load_upload_queue_unlocked(paths)?;
+        let mut changed = false;
+        for job in &mut queue.jobs {
+            if job.job_id == job_id {
+                job.status = UploadJobStatus::Pending;
+                job.last_error = None;
+                job.updated_at = Utc::now();
+                changed = true;
+            }
         }
-    }
-    if changed {
-        save_upload_queue(paths, &queue)?;
-    }
-    Ok(changed)
+        if changed {
+            save_upload_queue_unlocked(paths, &queue)?;
+        }
+        Ok(changed)
+    })
 }
 
 pub fn grant_gofile_consent_and_retry(paths: &AppPaths, job_id: &str) -> Result<bool> {
-    let mut queue = load_upload_queue(paths)?;
-    let mut changed = false;
-    for job in &mut queue.jobs {
-        if job.job_id == job_id {
-            job.gofile_consent_granted = true;
-            job.preferred_provider = Some(BundleProviderKind::Gofile);
-            job.status = UploadJobStatus::Pending;
-            job.last_error = None;
-            job.updated_at = Utc::now();
-            changed = true;
+    clear_job_canceled_in_memory(job_id);
+    with_queue_file_lock(paths, || {
+        let mut queue = load_upload_queue_unlocked(paths)?;
+        let mut changed = false;
+        for job in &mut queue.jobs {
+            if job.job_id == job_id {
+                job.gofile_consent_granted = true;
+                job.preferred_provider = Some(BundleProviderKind::Gofile);
+                job.status = UploadJobStatus::Pending;
+                job.last_error = None;
+                job.updated_at = Utc::now();
+                changed = true;
+            }
         }
-    }
-    if changed {
-        save_upload_queue(paths, &queue)?;
-    }
-    Ok(changed)
+        if changed {
+            save_upload_queue_unlocked(paths, &queue)?;
+        }
+        Ok(changed)
+    })
 }
 
 /// Spawn `agysync-cli worker run --quiet` fully detached from the parent process
@@ -555,10 +644,12 @@ pub fn grant_gofile_consent_and_retry(paths: &AppPaths, job_id: &str) -> Result<
 /// so uploads keep running even if Antigravity or the GUI exits immediately.
 pub fn spawn_detached_worker(cli_binary: &Path, paths: &AppPaths) -> std::io::Result<()> {
     let mut cmd = Command::new(cli_binary);
-    cmd.args(["worker", "run", "--quiet"])
+    cmd.args(["worker", "run", "--quiet", "--session", paths.session.as_str()])
         .env("AGYSYNC_HOME", &paths.home_dir)
         .env("AGYSYNC_GEMINI_DIR", &paths.gemini_dir)
         .env("AGYSYNC_DIR", &paths.agysync_dir)
+        .env("AGYSYNC_OPENCODE_CONFIG_DIR", &paths.opencode_config_dir)
+        .env("AGYSYNC_OPENCODE_DATA_DIR", &paths.opencode_data_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -580,7 +671,16 @@ pub fn spawn_detached_worker(cli_binary: &Path, paths: &AppPaths) -> std::io::Re
         }
     }
 
-    let _child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
+    #[cfg(unix)]
+    {
+        // Reap detached child if parent stays alive long enough to avoid zombie table entries.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = &mut child;
     Ok(())
 }
 
@@ -704,14 +804,14 @@ pub fn process_upload_queue_with_callback(
     };
 
     let mutate_queue = |f: &dyn Fn(&mut UploadQueueFile)| -> Result<()> {
-        let _guard = queue_file_lock()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut queue = load_upload_queue_unlocked(&effective)?;
-        f(&mut queue);
-        save_upload_queue_unlocked(&effective, &queue)?;
-        if let Some(cb) = on_queue_change {
-            cb(&queue);
+        let maybe_snapshot = with_queue_file_lock(&effective, || {
+            let mut queue = load_upload_queue_unlocked(&effective)?;
+            f(&mut queue);
+            save_upload_queue_unlocked(&effective, &queue)?;
+            Ok(on_queue_change.is_some().then_some(queue))
+        })?;
+        if let (Some(cb), Some(snapshot)) = (on_queue_change, maybe_snapshot) {
+            cb(&snapshot);
         }
         Ok(())
     };
@@ -739,19 +839,16 @@ pub fn process_upload_queue_with_callback(
     }
 
     loop {
-        let batch: Vec<UploadJob> = {
-            let _guard = queue_file_lock()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let batch: Vec<UploadJob> = with_queue_file_lock(&effective, || {
             let queue = load_upload_queue_unlocked(&effective)?;
-            queue
+            Ok(queue
                 .jobs
                 .iter()
                 .filter(|j| j.status == UploadJobStatus::Pending)
                 .take(BATCH_CONCURRENCY)
                 .cloned()
-                .collect()
-        };
+                .collect())
+        })?;
 
         if batch.is_empty() {
             break;
@@ -764,7 +861,7 @@ pub fn process_upload_queue_with_callback(
         mutate_queue(&|q| {
             let now = Utc::now();
             for j in &mut q.jobs {
-                if batch_ids.contains(&j.job_id) {
+                if batch_ids.contains(&j.job_id) && j.status == UploadJobStatus::Pending {
                     j.status = UploadJobStatus::Compressing;
                     j.updated_at = now;
                 }
@@ -1120,13 +1217,28 @@ pub fn process_upload_queue_with_callback(
         }
     }
 
+    // Never unlink worker.lock on exit to prevent cross-process inode lock races.
     let _ = lock_file.unlock();
-    let _ = fs::remove_file(&lock_path);
     Ok(summary)
 }
 
 fn quick_git_remote(dir: &Path) -> Option<String> {
-    let git_cfg_path = dir.join(".git").join("config");
+    let dot_git = dir.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let ptr = fs::read_to_string(&dot_git).ok()?;
+        let rest = ptr.trim().strip_prefix("gitdir:")?.trim();
+        let resolved = PathBuf::from(rest);
+        if resolved.is_absolute() {
+            resolved
+        } else {
+            dir.join(resolved)
+        }
+    } else {
+        return None;
+    };
+    let git_cfg_path = git_dir.join("config");
     let raw = fs::read_to_string(git_cfg_path).ok()?;
     let mut in_origin = false;
     for line in raw.lines() {
@@ -1136,10 +1248,9 @@ fn quick_git_remote(dir: &Path) -> Option<String> {
             continue;
         }
         if in_origin {
-            if let Some(rest) = trimmed.strip_prefix("url") {
-                let rest = rest.trim_start();
-                if let Some(val) = rest.strip_prefix('=') {
-                    let url = val.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("url") {
+                    let url = v.trim();
                     if !url.is_empty() {
                         return Some(url.to_string());
                     }

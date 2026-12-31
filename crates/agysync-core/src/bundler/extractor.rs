@@ -1,15 +1,17 @@
 use crate::bundler::archiver::{decompress_chunks_to_dir, sanitize_filename_slug};
-use crate::config::{atomic_write_bytes, atomic_write_str, save_config, AppPaths};
+use crate::config::{atomic_write_str, sanitize_slug, save_config, AppPaths};
 use crate::error::{AgySyncError, Result};
 use crate::manifest::file_mtime_unix_secs;
 use crate::models::{BundleRecord, OsKind, SyncConfig, WorkspaceMapping};
 use crate::path_mapper::PathMapper;
 use crate::projects::discovery::DEFAULT_EXCLUDED_PROJECT_DIRS;
+use crate::vault_sync::effective_workspaces_for_mapping;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
-use tempfile::TempDir;
+use tempfile::{NamedTempFile, TempDir};
 use walkdir::WalkDir;
 
 /// Local file detected as newer than the remote bundle's `created_at` timestamp.
@@ -140,10 +142,11 @@ pub fn extract_and_link_project(
     // 3. Optional quick backup of existing files in dest_dir that will be overwritten.
     let backup_dir = if opts.create_backup && dest_dir.is_dir() {
         let ts = Utc::now().format("%Y%m%dT%H%M%SZ");
+        let safe_id = sanitize_slug(&bundle.project_id);
         let bdir = effective
             .agysync_dir
             .join("backups")
-            .join(format!("{}-{ts}", bundle.project_id));
+            .join(format!("{safe_id}-{ts}"));
         create_quick_backup_for_overlay(&staging_root, dest_dir, &bdir)?;
         Some(bdir)
     } else {
@@ -193,12 +196,70 @@ fn detect_existing_dep_dirs(dest_dir: &Path) -> Vec<String> {
     preserved
 }
 
+fn stream_copy_atomic(src: &Path, target: &Path) -> Result<()> {
+    let parent = target.parent().ok_or_else(|| {
+        AgySyncError::Config(format!("Target path has no parent: {}", target.display()))
+    })?;
+    fs::create_dir_all(parent).map_err(|e| AgySyncError::io_path(parent, e))?;
+
+    let mut in_file = File::open(src).map_err(|e| AgySyncError::io_path(src, e))?;
+    let meta = in_file.metadata().map_err(|e| AgySyncError::io_path(src, e))?;
+    let mut tmp = NamedTempFile::new_in(parent).map_err(|e| AgySyncError::io_path(parent, e))?;
+    io::copy(&mut in_file, tmp.as_file_mut()).map_err(|e| AgySyncError::io_path(target, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(meta.permissions().mode());
+        let _ = tmp.as_file().set_permissions(perms);
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+
+    let mut attempt = 0u32;
+    loop {
+        match tmp.persist(target) {
+            Ok(_) => return Ok(()),
+            Err(persist_err) => {
+                let raw = persist_err.error.raw_os_error();
+                let retryable = persist_err.error.kind() == io::ErrorKind::PermissionDenied
+                    || raw == Some(5)
+                    || raw == Some(32);
+                if retryable && attempt < 8 {
+                    attempt += 1;
+                    tmp = persist_err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(20 * u64::from(attempt)));
+                    continue;
+                }
+                return Err(AgySyncError::io_path(target, persist_err.error));
+            }
+        }
+    }
+}
+
 fn create_quick_backup_for_overlay(
     staging_root: &Path,
     dest_dir: &Path,
     backup_dir: &Path,
 ) -> Result<()> {
-    for entry in WalkDir::new(staging_root).follow_links(false) {
+    for entry in WalkDir::new(staging_root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                if DEFAULT_EXCLUDED_PROJECT_DIRS
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(&name))
+                {
+                    return false;
+                }
+            }
+            true
+        })
+    {
         let Ok(entry) = entry else { continue };
         if !entry.file_type().is_file() {
             continue;
@@ -208,8 +269,7 @@ fn create_quick_backup_for_overlay(
         };
         let existing = dest_dir.join(rel);
         if existing.is_file() {
-            let bytes = fs::read(&existing).map_err(|e| AgySyncError::io_path(&existing, e))?;
-            atomic_write_bytes(&backup_dir.join(rel), &bytes)?;
+            stream_copy_atomic(&existing, &backup_dir.join(rel))?;
         }
     }
     Ok(())
@@ -249,8 +309,7 @@ fn overlay_staging_preserving_deps(staging_root: &Path, dest_dir: &Path) -> Resu
         if entry.file_type().is_dir() {
             fs::create_dir_all(&target).map_err(|e| AgySyncError::io_path(&target, e))?;
         } else if entry.file_type().is_file() {
-            let bytes = fs::read(entry.path()).map_err(|e| AgySyncError::io_path(entry.path(), e))?;
-            atomic_write_bytes(&target, &bytes)?;
+            stream_copy_atomic(entry.path(), &target)?;
             applied += 1;
         }
     }
@@ -285,7 +344,20 @@ pub fn upsert_project_workspace_mapping(
     }
 
     let alias = if config.workspaces.iter().any(|w| w.alias == base_alias) {
-        format!("{base_alias}-{}", &project_id[project_id.len().saturating_sub(4)..])
+        let suffix: String = project_id
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let candidate = format!("{base_alias}-{suffix}");
+        if config.workspaces.iter().any(|w| w.alias == candidate) {
+            format!("{base_alias}-{}", sanitize_slug(project_id))
+        } else {
+            candidate
+        }
     } else {
         base_alias
     };
@@ -307,7 +379,8 @@ pub fn rewrite_antigravity_memory_paths(
     config: &SyncConfig,
     target_os: OsKind,
 ) -> Result<usize> {
-    let mapper = PathMapper::new(target_os, &effective.home_dir, &config.workspaces);
+    let mapped_workspaces = effective_workspaces_for_mapping(config);
+    let mapper = PathMapper::new(target_os, &effective.home_dir, &mapped_workspaces);
     let mut rewritten = 0usize;
 
     let targets: &[(PathBuf, Option<usize>)] = &[
@@ -347,7 +420,9 @@ pub fn rewrite_antigravity_memory_paths(
             if !original.contains("{{AGY_") {
                 continue;
             }
-            let updated = mapper.denormalize_file(entry.path(), &original)?;
+            let Ok(updated) = mapper.denormalize_file(entry.path(), &original) else {
+                continue;
+            };
             if updated != original {
                 atomic_write_str(entry.path(), &updated)?;
                 rewritten += 1;

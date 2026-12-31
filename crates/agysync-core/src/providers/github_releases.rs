@@ -1,13 +1,14 @@
 use crate::auth::{GITHUB_API_BASE, USER_AGENT};
 use crate::bundler::ChunkArtifact;
+use crate::config::{is_allowed_https_url, validate_single_filename};
 use crate::error::{AgySyncError, Result};
 use crate::manifest::sha256_file;
 use crate::models::{BundlePart, GithubBundleRef};
 use reqwest::blocking::{Body, Client};
-use reqwest::StatusCode;
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use std::fs::{self, File};
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -48,7 +49,7 @@ impl GitHubReleasesClient {
     ) -> Result<Self> {
         let http = Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| AgySyncError::Transfer(format!("Failed to build HTTP client: {e}")))?;
         Ok(Self {
@@ -68,10 +69,16 @@ impl GitHubReleasesClient {
         body_text: &str,
         token: &str,
     ) -> Result<CreatedRelease> {
-        let url = format!("{}/repos/{owner}/{repo}/releases", self.api_base);
+        let url = format!(
+            "{}/repos/{}/{}/releases",
+            self.api_base,
+            url_encode_component(owner),
+            url_encode_component(repo)
+        );
         let resp = self
             .http
             .post(&url)
+            .timeout(Duration::from_secs(30))
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -198,7 +205,12 @@ impl GitHubReleasesClient {
             }
             match self.upload_single_part(upload_base_url, chunk, token) {
                 Ok(part) => return Ok(part),
-                Err(e) => last_err = e.to_string(),
+                Err((retryable, msg)) => {
+                    last_err = msg;
+                    if !retryable {
+                        break;
+                    }
+                }
             }
         }
         Err(AgySyncError::Transfer(format!(
@@ -212,8 +224,9 @@ impl GitHubReleasesClient {
         upload_base_url: &str,
         chunk: &ChunkArtifact,
         token: &str,
-    ) -> Result<BundlePart> {
-        let file = File::open(&chunk.path).map_err(|e| AgySyncError::io_path(&chunk.path, e))?;
+    ) -> std::result::Result<BundlePart, (bool, String)> {
+        let file = File::open(&chunk.path)
+            .map_err(|e| (false, AgySyncError::io_path(&chunk.path, e).to_string()))?;
         let sep = if upload_base_url.contains('?') { "&" } else { "?" };
         let url = format!("{upload_base_url}{sep}name={}", url_encode_component(&chunk.filename));
 
@@ -226,14 +239,13 @@ impl GitHubReleasesClient {
             .header("X-GitHub-Api-Version", "2022-11-28")
             .body(Body::sized(file, chunk.size))
             .send()
-            .map_err(|e| AgySyncError::Transfer(format!("Upload request failed: {e}")))?;
+            .map_err(|e| (true, format!("Upload request failed: {e}")))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
-            return Err(AgySyncError::Transfer(format!(
-                "Asset upload returned HTTP {status}: {body}"
-            )));
+            let retryable = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+            return Err((retryable, format!("Asset upload returned HTTP {status}: {body}")));
         }
 
         #[derive(Deserialize)]
@@ -245,13 +257,16 @@ impl GitHubReleasesClient {
 
         let dto: AssetDto = resp
             .json()
-            .map_err(|e| AgySyncError::Transfer(format!("Invalid uploaded asset JSON: {e}")))?;
+            .map_err(|e| (false, format!("Invalid uploaded asset JSON: {e}")))?;
 
         if dto.size != chunk.size {
-            return Err(AgySyncError::Transfer(format!(
-                "Uploaded asset size mismatch for {}: local {} != remote {}",
-                chunk.filename, chunk.size, dto.size
-            )));
+            return Err((
+                true,
+                format!(
+                    "Uploaded asset size mismatch for {}: local {} != remote {}",
+                    chunk.filename, chunk.size, dto.size
+                ),
+            ));
         }
 
         Ok(BundlePart {
@@ -286,12 +301,28 @@ impl GitHubReleasesClient {
         let mut total_bytes = 0u64;
 
         for (i, part) in sorted.iter().enumerate() {
-            let out_path = dest_dir.join(&part.filename);
-            let url = match part.asset_id {
-                Some(id) => format!("{}/repos/{owner}/{repo}/releases/assets/{id}", self.api_base),
-                None => part.download_url.clone().ok_or_else(|| {
-                    AgySyncError::Transfer(format!("Missing asset_id/download_url for {}", part.filename))
-                })?,
+            let safe_name = validate_single_filename(&part.filename)?;
+            let out_path = dest_dir.join(&safe_name);
+            let (url, attach_token) = match part.asset_id {
+                Some(id) => (
+                    format!(
+                        "{}/repos/{}/{}/releases/assets/{id}",
+                        self.api_base,
+                        url_encode_component(owner),
+                        url_encode_component(repo)
+                    ),
+                    true,
+                ),
+                None => {
+                    let dl = part.download_url.clone().ok_or_else(|| {
+                        AgySyncError::Transfer(format!(
+                            "Missing asset_id/download_url for {safe_name}"
+                        ))
+                    })?;
+                    let send_auth = dl.starts_with(&self.api_base)
+                        || is_allowed_https_url(&dl, &["api.github.com", "github.com"]);
+                    (dl, send_auth)
+                }
             };
 
             let mut last_err = String::new();
@@ -300,18 +331,27 @@ impl GitHubReleasesClient {
                 if attempt > 0 {
                     thread::sleep(Duration::from_millis(500 * (1u64 << attempt)));
                 }
-                match self.download_single_asset(&url, &out_path, &part.sha256, token) {
+                match self.download_single_asset(
+                    &url,
+                    &out_path,
+                    &part.sha256,
+                    if attach_token { Some(token) } else { None },
+                ) {
                     Ok(()) => {
                         ok = true;
                         break;
                     }
-                    Err(e) => last_err = e.to_string(),
+                    Err((retryable, msg)) => {
+                        last_err = msg;
+                        if !retryable {
+                            break;
+                        }
+                    }
                 }
             }
             if !ok {
                 return Err(AgySyncError::Transfer(format!(
-                    "Failed to download {} after 3 attempts: {last_err}",
-                    part.filename
+                    "Failed to download {safe_name} after retries: {last_err}"
                 )));
             }
 
@@ -328,46 +368,63 @@ impl GitHubReleasesClient {
         url: &str,
         out_path: &Path,
         expected_sha256: &str,
-        token: &str,
-    ) -> Result<()> {
-        let mut resp = self
+        token: Option<&str>,
+    ) -> std::result::Result<(), (bool, String)> {
+        let mut req = self
             .http
             .get(url)
-            .bearer_auth(token)
             .header("Accept", "application/octet-stream")
-            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let mut resp = req
             .send()
-            .map_err(|e| AgySyncError::Transfer(format!("Download request failed: {e}")))?;
+            .map_err(|e| (true, format!("Download request failed: {e}")))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
-            return Err(AgySyncError::Transfer(format!(
-                "Asset download returned HTTP {status}: {body}"
-            )));
+            let retryable = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+            return Err((retryable, format!("Asset download returned HTTP {status}: {body}")));
         }
 
         let tmp_path = out_path.with_extension("downloading");
-        {
-            let file =
-                File::create(&tmp_path).map_err(|e| AgySyncError::io_path(&tmp_path, e))?;
+        let stream_res = (|| -> io::Result<()> {
+            let file = File::create(&tmp_path)?;
             let mut writer = BufWriter::with_capacity(256 * 1024, file);
-            io::copy(&mut resp, &mut writer)
-                .map_err(|e| AgySyncError::Transfer(format!("Failed streaming download: {e}")))?;
+            io::copy(&mut resp, &mut writer)?;
+            writer.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = stream_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err((true, format!("Failed streaming download: {e}")));
         }
 
-        let actual = sha256_file(&tmp_path)?;
+        let actual = sha256_file(&tmp_path).map_err(|e| (false, e.to_string()))?;
         if !actual.eq_ignore_ascii_case(expected_sha256) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(AgySyncError::Transfer(format!(
-                "Downloaded asset SHA-256 mismatch: expected {expected_sha256}, got {actual}"
-            )));
+            return Err((
+                true,
+                format!(
+                    "Downloaded asset SHA-256 mismatch: expected {expected_sha256}, got {actual}"
+                ),
+            ));
         }
 
-        if out_path.exists() {
-            let _ = fs::remove_file(out_path);
+        if let Err(e) = fs::rename(&tmp_path, out_path) {
+            if out_path.exists() {
+                let _ = fs::remove_file(out_path);
+                if let Err(e2) = fs::rename(&tmp_path, out_path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err((false, AgySyncError::io_path(out_path, e2).to_string()));
+                }
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+                return Err((false, AgySyncError::io_path(out_path, e).to_string()));
+            }
         }
-        fs::rename(&tmp_path, out_path).map_err(|e| AgySyncError::io_path(out_path, e))?;
         Ok(())
     }
 
@@ -381,12 +438,16 @@ impl GitHubReleasesClient {
         token: &str,
     ) -> Result<()> {
         let rel_url = format!(
-            "{}/repos/{owner}/{repo}/releases/{}",
-            self.api_base, gh_ref.release_id
+            "{}/repos/{}/{}/releases/{}",
+            self.api_base,
+            url_encode_component(owner),
+            url_encode_component(repo),
+            gh_ref.release_id
         );
         let resp = self
             .http
             .delete(&rel_url)
+            .timeout(Duration::from_secs(30))
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -403,13 +464,16 @@ impl GitHubReleasesClient {
 
         // Best-effort tag ref cleanup
         let tag_url = format!(
-            "{}/repos/{owner}/{repo}/git/refs/tags/{}",
+            "{}/repos/{}/{}/git/refs/tags/{}",
             self.api_base,
+            url_encode_component(owner),
+            url_encode_component(repo),
             url_encode_component(&gh_ref.release_tag)
         );
         let _ = self
             .http
             .delete(&tag_url)
+            .timeout(Duration::from_secs(30))
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -427,8 +491,10 @@ impl GitHubReleasesClient {
         repo: &str,
         token: Option<&str>,
     ) -> ResolvedGitHubLink {
-        let fallback_repo_url = format!("https://github.com/{owner}/{repo}");
-        let repo_api = format!("{}/repos/{owner}/{repo}", self.api_base);
+        let enc_owner = url_encode_component(owner);
+        let enc_repo = url_encode_component(repo);
+        let fallback_repo_url = format!("https://github.com/{enc_owner}/{enc_repo}");
+        let repo_api = format!("{}/repos/{enc_owner}/{enc_repo}", self.api_base);
 
         let mut req = self
             .http
@@ -484,7 +550,7 @@ impl GitHubReleasesClient {
             };
         }
 
-        let pages_api = format!("{}/repos/{owner}/{repo}/pages", self.api_base);
+        let pages_api = format!("{}/repos/{enc_owner}/{enc_repo}/pages", self.api_base);
         let mut pages_req = self
             .http
             .get(&pages_api)
@@ -541,31 +607,65 @@ impl GitHubReleasesClient {
     }
 }
 
-/// Returns true if `remote_url` points to a GitHub repository.
+/// Returns true if `remote_url` genuinely points to `github.com`.
 pub fn is_github_remote_url(remote_url: &str) -> bool {
-    let lower = remote_url.trim().to_ascii_lowercase();
-    lower.contains("github.com/") || lower.starts_with("git@github.com:")
+    let trimmed = remote_url.trim();
+    if trimmed.to_ascii_lowercase().starts_with("git@github.com:") {
+        return true;
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "http" | "https" | "ssh" | "git") {
+            return matches!(
+                parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+                Some("github.com")
+            );
+        }
+    }
+    false
 }
 
-/// Extract `(owner, repo)` from a GitHub HTTPS or SSH remote URL.
+/// Extract `(owner, repo)` from a GitHub HTTPS/SSH remote URL (or local mock `.../owner/repo` path).
 pub fn parse_github_owner_repo(remote_url: &str) -> Result<(String, String)> {
-    let normalized = remote_url
-        .trim()
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .to_string();
-    let trimmed = normalized.as_str();
-    let path_part = if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
-        rest
-    } else if let Some(idx) = trimmed.find("github.com/") {
-        &trimmed[idx + "github.com/".len()..]
-    } else {
-        // Fallback for local/mock remotes formatted as `.../owner/repo`
-        let parts: Vec<&str> = trimmed.rsplit('/').take(2).collect();
+    let trimmed = remote_url.trim();
+    let path_part = if let Some(rest) = trimmed
+        .strip_prefix("git@github.com:")
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))
+    {
+        rest.trim_end_matches('/').trim_end_matches(".git").to_string()
+    } else if let Some(parsed) = Url::parse(trimmed)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https" | "ssh" | "git"))
+    {
+        let host = parsed
+            .host_str()
+            .map(|h| h.to_ascii_lowercase())
+            .unwrap_or_default();
+        if host != "github.com" {
+            return Err(AgySyncError::Transfer(format!(
+                "Remote URL host '{host}' is not github.com"
+            )));
+        }
+        parsed
+            .path()
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .trim_end_matches(".git")
+            .to_string()
+    } else if !trimmed.contains("://") {
+        // Local filesystem mock remote formatted as `.../owner/repo(.git)` (including Windows `C:\...`).
+        let norm = trimmed
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .trim_end_matches(".git")
+            .to_string();
+        let parts: Vec<&str> = norm.rsplit('/').take(2).collect();
         if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() {
             return Ok((parts[1].to_string(), parts[0].to_string()));
         }
+        return Err(AgySyncError::Transfer(format!(
+            "Could not extract GitHub owner/repo from remote URL: {remote_url}"
+        )));
+    } else {
         return Err(AgySyncError::Transfer(format!(
             "Could not extract GitHub owner/repo from remote URL: {remote_url}"
         )));
@@ -582,7 +682,7 @@ pub fn parse_github_owner_repo(remote_url: &str) -> Result<(String, String)> {
     Ok((owner.to_string(), repo.to_string()))
 }
 
-fn url_encode_component(s: &str) -> String {
+pub(crate) fn url_encode_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -592,4 +692,27 @@ fn url_encode_component(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_github_remotes_and_rejects_spoofed_hosts() {
+        assert!(is_github_remote_url("https://github.com/org/repo.git"));
+        assert!(is_github_remote_url("git@github.com:org/repo.git"));
+        assert!(!is_github_remote_url("https://evil.com/github.com/org/repo.git"));
+        assert!(!is_github_remote_url(r"C:\Users\demo\org\repo.git"));
+
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/org/repo.git").unwrap(),
+            ("org".to_string(), "repo".to_string())
+        );
+        assert_eq!(
+            parse_github_owner_repo(r"C:\Users\demo\owner\vault.git").unwrap(),
+            ("owner".to_string(), "vault".to_string())
+        );
+        assert!(parse_github_owner_repo("https://evil.com/github.com/org/repo.git").is_err());
+    }
 }

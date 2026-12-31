@@ -1,7 +1,8 @@
-use crate::config::AppPaths;
+use crate::config::{redact_sensitive_text, AppPaths};
 use chrono::Utc;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 
 /// Maximum log file size before automatic rotation (5 MiB).
 pub const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -19,13 +20,18 @@ pub fn append_log(paths: &AppPaths, level: &str, message: &str) {
         }
     }
 
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.log_file)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    if let Ok(mut file) = opts.open(&paths.log_file) {
         let ts = Utc::now().to_rfc3339();
-        let _ = writeln!(file, "[{ts}] [{level}] {message}");
+        let safe_msg = redact_sensitive_text(message);
+        let _ = writeln!(file, "[{ts}] [{level}] {safe_msg}");
     }
 }
 
@@ -33,7 +39,7 @@ pub fn append_log(paths: &AppPaths, level: &str, message: &str) {
 /// Safe for GUI/CLI diagnostic paths (never touches `stdout`, keeping hook protojson intact).
 pub fn append_log_stderr(paths: &AppPaths, level: &str, message: &str) {
     append_log(paths, level, message);
-    eprintln!("[AgySync][{level}] {message}");
+    eprintln!("[AgySync][{level}] {}", redact_sensitive_text(message));
 }
 
 /// Append a diagnostic log line using `AppPaths::detect()` and mirror it to `stderr`.
@@ -41,20 +47,26 @@ pub fn log_diagnostic(level: &str, message: &str) {
     if let Ok(paths) = AppPaths::detect() {
         append_log(&paths, level, message);
     }
-    eprintln!("[AgySync][{level}] {message}");
+    eprintln!("[AgySync][{level}] {}", redact_sensitive_text(message));
 }
 
-/// Read up to the last `max_lines` entries from `~/.agysync/sync.log`.
+/// Read up to the last `max_lines` entries from `~/.agysync/sync.log` using a bounded ring buffer.
 pub fn read_log_tail(paths: &AppPaths, max_lines: usize) -> Vec<String> {
-    let Ok(content) = fs::read_to_string(&paths.log_file) else {
+    if max_lines == 0 {
+        return Vec::new();
+    }
+    let Ok(file) = File::open(&paths.log_file) else {
         return Vec::new();
     };
-    let lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-    if lines.len() <= max_lines {
-        lines
-    } else {
-        lines[lines.len() - max_lines..].to_vec()
+    let reader = BufReader::new(file);
+    let mut ring: VecDeque<String> = VecDeque::with_capacity(max_lines.min(1024));
+    for line in reader.lines().map_while(Result::ok) {
+        if ring.len() == max_lines {
+            ring.pop_front();
+        }
+        ring.push_back(line);
     }
+    ring.into_iter().collect()
 }
 
 #[cfg(test)]

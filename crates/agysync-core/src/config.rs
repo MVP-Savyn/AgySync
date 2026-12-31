@@ -1,18 +1,141 @@
 use crate::error::{AgySyncError, Result};
-use crate::models::{BundleRecord, OsKind, SyncConfig};
+use crate::models::{AppSessionKind, BundleRecord, OsKind, SyncConfig};
 use directories::BaseDirs;
+use fs2::FileExt;
 use sha2::{Digest, Sha256};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use tempfile::NamedTempFile;
+
+/// Shared Windows process creation flag to prevent console windows flashing from GUI/hooks.
+#[cfg(target_os = "windows")]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Maximum length for the user-chosen permanent machine display name.
+pub const MAX_MACHINE_NAME_LEN: usize = 40;
+
+/// Validate that a vault/archive-relative path contains only normal components and no traversal,
+/// roots, drive prefixes, backslashes, or NUL bytes.
+pub fn validate_safe_relative_path(raw: &str) -> Result<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
+        return Err(AgySyncError::Config(format!(
+            "Unsafe relative path rejected: '{raw}'"
+        )));
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            _ => {
+                return Err(AgySyncError::Config(format!(
+                    "Unsafe relative path component rejected: '{raw}'"
+                )));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(AgySyncError::Config(format!(
+            "Empty relative path rejected: '{raw}'"
+        )));
+    }
+    Ok(clean)
+}
+
+/// Validate that a filename (e.g. from remote `transfers.json`) is a single safe path segment.
+pub fn validate_single_filename(raw: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.contains('\0')
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains(':')
+    {
+        return Err(AgySyncError::Config(format!(
+            "Unsafe filename rejected: '{raw}'"
+        )));
+    }
+    let mut comps = Path::new(raw).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(raw.to_string()),
+        _ => Err(AgySyncError::Config(format!(
+            "Unsafe filename rejected: '{raw}'"
+        ))),
+    }
+}
+
+/// Convert an arbitrary identifier into a filesystem/Git-tag safe ASCII slug.
+pub fn sanitize_slug(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(|c| c == '_' || c == '-');
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Validate that `raw_url` uses `https://` and targets one of `allowed_hosts`
+/// (exact host or subdomain when prefixed with `.`).
+pub fn is_allowed_https_url(raw_url: &str, allowed_hosts: &[&str]) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    allowed_hosts.iter().any(|allowed| {
+        let a = allowed.to_ascii_lowercase();
+        if let Some(suffix) = a.strip_prefix('.') {
+            host == suffix || host.ends_with(&a)
+        } else {
+            host == a
+        }
+    })
+}
+
+/// Redact embedded credentials (`scheme://user:pass@host`) and auth header values from log/error text.
+pub fn redact_sensitive_text(input: &str) -> String {
+    if !input.contains('@')
+        && !input.to_ascii_lowercase().contains("authorization")
+        && !input.to_ascii_lowercase().contains("bearer ")
+        && !input.to_ascii_lowercase().contains("basic ")
+    {
+        return input.to_string();
+    }
+    static URL_CRED_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static HDR_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let url_re = URL_CRED_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(https?://)([^/\s:@]+):([^/\s@]+)@").expect("url cred regex")
+    });
+    let hdr_re = HDR_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(authorization\s*[:=]\s*(?:basic|bearer)\s+)[^\s,;]+")
+            .expect("auth header regex")
+    });
+    let step1 = url_re.replace_all(input, "${1}***:***@");
+    hdr_re.replace_all(&step1, "${1}***").into_owned()
+}
 
 /// Resolved filesystem locations for Antigravity and `agysync`.
 /// All components receive `AppPaths` by injection so tests run fully isolated
 /// and production paths adapt cleanly to Windows, Linux, and macOS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
+    pub session: AppSessionKind,
     pub home_dir: PathBuf,
     pub gemini_dir: PathBuf,
     pub antigravity_dir: PathBuf,
@@ -23,6 +146,11 @@ pub struct AppPaths {
     pub state_file: PathBuf,
     pub lock_file: PathBuf,
     pub log_file: PathBuf,
+    pub opencode_config_dir: PathBuf,
+    pub opencode_data_dir: PathBuf,
+    pub opencode_vault_dir: PathBuf,
+    pub opencode_state_file: PathBuf,
+    pub opencode_lock_file: PathBuf,
 }
 
 impl AppPaths {
@@ -30,6 +158,8 @@ impl AppPaths {
     /// - `AGYSYNC_HOME`
     /// - `AGYSYNC_GEMINI_DIR`
     /// - `AGYSYNC_DIR`
+    /// - `AGYSYNC_OPENCODE_CONFIG_DIR`
+    /// - `AGYSYNC_OPENCODE_DATA_DIR`
     pub fn detect() -> Result<Self> {
         let home_dir = match std::env::var_os("AGYSYNC_HOME") {
             Some(v) if !v.is_empty() => PathBuf::from(v),
@@ -50,7 +180,29 @@ impl AppPaths {
             _ => home_dir.join(".agysync"),
         };
 
-        Ok(Self::from_roots(home_dir, gemini_dir, agysync_dir))
+        let mut paths = Self::from_roots(home_dir, gemini_dir, agysync_dir);
+
+        if let Some(v) = std::env::var_os("AGYSYNC_OPENCODE_CONFIG_DIR") {
+            if !v.is_empty() {
+                paths.opencode_config_dir = PathBuf::from(v);
+            }
+        } else if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                paths.opencode_config_dir = PathBuf::from(xdg).join("opencode");
+            }
+        }
+
+        if let Some(v) = std::env::var_os("AGYSYNC_OPENCODE_DATA_DIR") {
+            if !v.is_empty() {
+                paths.opencode_data_dir = PathBuf::from(v);
+            }
+        } else if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            if !xdg.is_empty() {
+                paths.opencode_data_dir = PathBuf::from(xdg).join("opencode");
+            }
+        }
+
+        Ok(paths)
     }
 
     /// Construct deterministic paths from explicit roots (used by tests and custom setups).
@@ -62,8 +214,40 @@ impl AppPaths {
         let state_file = agysync_dir.join("state.json");
         let lock_file = agysync_dir.join("agysync.lock");
         let log_file = agysync_dir.join("sync.log");
+        let opencode_config_dir = {
+            let primary = home_dir.join(".config").join("opencode");
+            if primary.exists() {
+                primary
+            } else if cfg!(target_os = "windows") {
+                std::env::var_os("APPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| PathBuf::from(v).join("opencode"))
+                    .filter(|p| p.exists())
+                    .unwrap_or(primary)
+            } else {
+                primary
+            }
+        };
+        let opencode_data_dir = {
+            let primary = home_dir.join(".local").join("share").join("opencode");
+            if primary.exists() {
+                primary
+            } else if cfg!(target_os = "windows") {
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| PathBuf::from(v).join("opencode"))
+                    .filter(|p| p.exists())
+                    .unwrap_or(primary)
+            } else {
+                primary
+            }
+        };
+        let opencode_vault_dir = agysync_dir.join("opensync-vault");
+        let opencode_state_file = agysync_dir.join("opencode_state.json");
+        let opencode_lock_file = agysync_dir.join("opensync.lock");
 
         Self {
+            session: AppSessionKind::Antigravity,
             home_dir,
             gemini_dir,
             antigravity_dir,
@@ -74,19 +258,47 @@ impl AppPaths {
             state_file,
             lock_file,
             log_file,
+            opencode_config_dir,
+            opencode_data_dir,
+            opencode_vault_dir,
+            opencode_state_file,
+            opencode_lock_file,
         }
     }
 
-    /// Return a copy of `AppPaths` with `gemini_dir` overridden if configured in `SyncConfig`.
+    /// Return a copy of `AppPaths` with `gemini_dir` and OpenCode overrides applied from `SyncConfig`.
     pub fn with_config_overrides(&self, config: &SyncConfig) -> Self {
-        match &config.gemini_dir_override {
-            Some(custom_gemini) => Self::from_roots(
+        let mut next = self.clone();
+        if let Some(custom_gemini) = &config.gemini_dir_override {
+            let rebuilt = Self::from_roots(
                 self.home_dir.clone(),
                 custom_gemini.clone(),
                 self.agysync_dir.clone(),
-            ),
-            None => self.clone(),
+            );
+            next.gemini_dir = rebuilt.gemini_dir;
+            next.antigravity_dir = rebuilt.antigravity_dir;
+            next.gemini_config_dir = rebuilt.gemini_config_dir;
         }
+        if let Some(oc_cfg) = &config.opencode.config_dir_override {
+            next.opencode_config_dir = oc_cfg.clone();
+        }
+        if let Some(oc_data) = &config.opencode.data_dir_override {
+            next.opencode_data_dir = oc_data.clone();
+        }
+        next
+    }
+
+    /// Project this `AppPaths` onto an isolated sync session (`Antigravity` -> `vault/`, `state.json`;
+    /// `OpenCode` -> `opensync-vault/`, `opencode_state.json`, `opensync.lock`, separate queue/staging).
+    pub fn for_session(&self, session: AppSessionKind) -> Self {
+        let mut next = self.clone();
+        next.session = session;
+        if session == AppSessionKind::OpenCode {
+            next.vault_dir = self.opencode_vault_dir.clone();
+            next.state_file = self.opencode_state_file.clone();
+            next.lock_file = self.opencode_lock_file.clone();
+        }
+        next
     }
 
     /// Ensure the `~/.agysync` data directory exists.
@@ -104,15 +316,24 @@ impl AppPaths {
     }
 
     pub fn dirty_projects_file(&self) -> PathBuf {
-        self.agysync_dir.join("dirty_projects.json")
+        match self.session {
+            AppSessionKind::Antigravity => self.agysync_dir.join("dirty_projects.json"),
+            AppSessionKind::OpenCode => self.agysync_dir.join("opencode_dirty_projects.json"),
+        }
     }
 
     pub fn upload_queue_file(&self) -> PathBuf {
-        self.agysync_dir.join("upload_queue.json")
+        match self.session {
+            AppSessionKind::Antigravity => self.agysync_dir.join("upload_queue.json"),
+            AppSessionKind::OpenCode => self.agysync_dir.join("opencode_upload_queue.json"),
+        }
     }
 
     pub fn worker_lock_file(&self) -> PathBuf {
-        self.agysync_dir.join("worker.lock")
+        match self.session {
+            AppSessionKind::Antigravity => self.agysync_dir.join("worker.lock"),
+            AppSessionKind::OpenCode => self.agysync_dir.join("opencode_worker.lock"),
+        }
     }
 
     pub fn gui_lock_file(&self) -> PathBuf {
@@ -124,7 +345,10 @@ impl AppPaths {
     }
 
     pub fn staging_dir(&self) -> PathBuf {
-        self.agysync_dir.join("staging")
+        match self.session {
+            AppSessionKind::Antigravity => self.agysync_dir.join("staging"),
+            AppSessionKind::OpenCode => self.agysync_dir.join("opensync_staging"),
+        }
     }
 
     pub fn skill_dir(&self) -> PathBuf {
@@ -208,6 +432,33 @@ pub fn save_config(paths: &AppPaths, config: &SyncConfig) -> Result<()> {
     atomic_write_str(&paths.config_file, &serialized)
 }
 
+/// Perform a cross-process locked read-modify-write update on `config.toml`.
+/// Never unlinks `config.lock` to avoid lockfile inode races.
+pub fn update_config<F>(paths: &AppPaths, mutator: F) -> Result<SyncConfig>
+where
+    F: FnOnce(&mut SyncConfig),
+{
+    paths.ensure_agysync_dir()?;
+    let lock_path = paths.agysync_dir.join("config.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| AgySyncError::io_path(&lock_path, e))?;
+    lock_file
+        .lock_exclusive()
+        .map_err(|e| AgySyncError::io_path(&lock_path, e))?;
+
+    let mut cfg = load_config(paths)?;
+    mutator(&mut cfg);
+    let res = save_config(paths, &cfg);
+    let _ = lock_file.unlock();
+    res?;
+    Ok(cfg)
+}
+
 /// Return a human-readable hostname for the current computer.
 pub fn current_machine_name() -> String {
     std::env::var("COMPUTERNAME")
@@ -260,8 +511,6 @@ pub fn detect_hardware_machine_id() -> Option<String> {
 fn read_raw_os_machine_id() -> Option<String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let output = Command::new("reg")
         .args([
@@ -373,7 +622,16 @@ pub fn ensure_persisted_machine_id(paths: &AppPaths, config: &mut SyncConfig) ->
     let hw = detect_hardware_machine_id();
     let (id, changed) = config.ensure_machine_id_with(hw.as_deref());
     if changed {
-        let _ = save_config(paths, config);
+        let updated_id = id.clone();
+        let prev_ids = config.previous_machine_ids.clone();
+        let _ = update_config(paths, |latest| {
+            latest.machine_id = Some(updated_id);
+            for old in prev_ids {
+                if !latest.previous_machine_ids.contains(&old) {
+                    latest.previous_machine_ids.push(old);
+                }
+            }
+        });
     }
     id
 }
@@ -473,5 +731,29 @@ mod tests {
             "SAVIN",
             OsKind::Windows,
         ));
+    }
+
+    #[test]
+    fn security_path_url_and_redaction_helpers_reject_unsafe_inputs() {
+        assert!(validate_safe_relative_path("brain/abc/plan.md").is_ok());
+        assert!(validate_safe_relative_path("../escape.md").is_err());
+        assert!(validate_safe_relative_path("/etc/passwd").is_err());
+        assert!(validate_safe_relative_path(r"brain\abc\plan.md").is_err());
+        assert!(validate_safe_relative_path("C:/Windows/win.ini").is_err());
+
+        assert!(validate_single_filename("proj.tar.zst.part001").is_ok());
+        assert!(validate_single_filename("../evil.tar.zst").is_err());
+        assert!(validate_single_filename("dir/file.tar.zst").is_err());
+        assert!(validate_single_filename("C:file.tar.zst").is_err());
+
+        assert!(is_allowed_https_url("https://api.github.com/repos/a/b", &["api.github.com"]));
+        assert!(is_allowed_https_url("https://store1.gofile.io/dl/x", &[".gofile.io"]));
+        assert!(!is_allowed_https_url("http://store1.gofile.io/dl/x", &[".gofile.io"]));
+        assert!(!is_allowed_https_url("https://evil.com/gofile.io/x", &[".gofile.io"]));
+        assert!(!is_allowed_https_url("https://user:pass@github.com/a/b", &["github.com"]));
+
+        let redacted = redact_sensitive_text("fatal: https://alice:s3cr3t@github.com/a/b.git");
+        assert!(!redacted.contains("s3cr3t"));
+        assert!(redacted.contains("https://***:***@github.com/a/b.git"));
     }
 }

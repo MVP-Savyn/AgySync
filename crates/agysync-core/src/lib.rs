@@ -10,6 +10,7 @@ pub mod locking;
 pub mod logging;
 pub mod manifest;
 pub mod models;
+pub mod opencode;
 pub mod path_mapper;
 pub mod projects;
 pub mod providers;
@@ -42,6 +43,10 @@ pub use locking::SyncLock;
 pub use logging::{append_log, append_log_stderr, log_diagnostic, read_log_tail};
 pub use manifest::{load_state, save_state, sha256_bytes, sha256_file};
 pub use models::*;
+pub use opencode::{
+    discover_opencode_projects, export_opencode_db, import_opencode_db, is_opencode_detected,
+    OpenCodeSyncOrchestrator,
+};
 pub use path_mapper::PathMapper;
 pub use projects::{
     compute_stable_project_id, discover_projects, inspect_project_dir, ProjectDiscoveryOptions,

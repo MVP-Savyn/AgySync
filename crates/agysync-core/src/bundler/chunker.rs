@@ -115,11 +115,15 @@ impl StreamingChunkWriter {
             let only = &mut self.finished_parts[0];
             let clean_path = self.output_dir.join(&self.base_filename);
             if only.path != clean_path {
-                if clean_path.exists() {
-                    let _ = fs::remove_file(&clean_path);
+                if let Err(err) = fs::rename(&only.path, &clean_path) {
+                    if clean_path.exists() {
+                        let _ = fs::remove_file(&clean_path);
+                        fs::rename(&only.path, &clean_path)
+                            .map_err(|e| AgySyncError::io_path(&clean_path, e))?;
+                    } else {
+                        return Err(AgySyncError::io_path(&clean_path, err));
+                    }
                 }
-                fs::rename(&only.path, &clean_path)
-                    .map_err(|e| AgySyncError::io_path(&clean_path, e))?;
                 only.path = clean_path;
                 only.filename = self.base_filename.clone();
             }
@@ -217,6 +221,9 @@ impl VerifiedChunkReader {
 
 impl Read for VerifiedChunkReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         loop {
             if self.current_reader.is_none() && !self.open_current()? {
                 if !self.verified_global {

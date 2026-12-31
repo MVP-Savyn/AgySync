@@ -54,6 +54,24 @@ pub const MANDATORY_EXCLUDES: &[&str] = &[
     "google_accounts.json",
     "**/installation_id",
     "installation_id",
+    "**/*.pem",
+    "*.pem",
+    "**/*.key",
+    "*.key",
+    "**/*.p12",
+    "*.p12",
+    "**/*.pfx",
+    "*.pfx",
+    "**/*.kdbx",
+    "*.kdbx",
+    "**/id_rsa*",
+    "id_rsa*",
+    "**/id_ed25519*",
+    "id_ed25519*",
+    "**/.npmrc",
+    ".npmrc",
+    "**/.netrc",
+    ".netrc",
 ];
 
 /// Text/context artifact extensions synced inside `brain/<uuid>/` when `sync_brain_media` is false.
@@ -131,7 +149,7 @@ impl ExclusionEngine {
             return ExclusionDecision::Exclude("mandatory_exclusion");
         }
 
-        if self.extra_globs.is_match(&normalized) {
+        if self.extra_globs.is_match(&normalized) || self.extra_globs.is_match(&lower) {
             return ExclusionDecision::Exclude("user_exclusion");
         }
 
@@ -201,6 +219,15 @@ desktop.ini
 .env.*
 google_accounts.json
 installation_id
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+id_rsa*
+id_ed25519*
+.npmrc
+.netrc
 "
     .to_string()
 }
@@ -254,6 +281,19 @@ mod tests {
             engine.evaluate("knowledge/huge.md", Some(30 * 1024 * 1024)),
             ExclusionDecision::ExcludeTooLarge { .. }
         ));
+
+        // Private keys / dotfiles
+        assert!(!engine.evaluate("config/server.pem", Some(128)).is_included());
+        assert!(!engine.evaluate("config/id_ed25519", Some(128)).is_included());
+        assert!(!engine.evaluate("config/.npmrc", Some(128)).is_included());
+
+        // Case-insensitive extra_globs
+        let scope = SyncScopeConfig {
+            extra_excludes: vec!["**/*.pdf".to_string()],
+            ..Default::default()
+        };
+        let custom_engine = ExclusionEngine::from_scope(&scope).unwrap();
+        assert!(!custom_engine.evaluate("knowledge/REPORT.PDF", Some(100)).is_included());
     }
 
     #[test]

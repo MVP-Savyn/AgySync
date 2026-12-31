@@ -6,7 +6,12 @@ use std::path::Path;
 /// Render the official global Antigravity Skill (`~/.gemini/config/skills/agysync/SKILL.md`)
 /// allowing the agent to list, upload, download, and check project bundle transfers directly from chat.
 pub fn render_agysync_skill_md(cli_binary_path: &Path) -> String {
-    let cli = cli_binary_path.to_string_lossy();
+    let cli_raw = cli_binary_path.to_string_lossy();
+    let cli_display = cli_raw.replace(['`', '\r', '\n'], "");
+    #[cfg(unix)]
+    let cli_cmd = format!("'{}'", cli_display.replace('\'', "'\\''"));
+    #[cfg(not(unix))]
+    let cli_cmd = format!("\"{}\"", cli_display.replace('"', ""));
     format!(
         r#"---
 name: agysync
@@ -19,19 +24,19 @@ description: >-
 
 # `agysync` — Project Transfer & Sync Skill
 
-Use the installed `agysync-cli` binary (`{cli}`) with `--json` output to inspect
+Use the installed `agysync-cli` binary (`{cli_display}`) with `--json` output to inspect
 and control project bundles and memory synchronization safely.
 
 ## Core Commands
 
 1. **List discovered projects & remote bundles across OSes:**
    ```bash
-   "{cli}" projects list --json
+   {cli_cmd} projects list --json
    ```
 2. **Upload one project or all modified projects (runs streaming multithreaded `tar` + `zstd`):**
    ```bash
-   "{cli}" bundle push <project_id> --json
-   "{cli}" bundle push --all --detached --json
+   {cli_cmd} bundle push <project_id> --json
+   {cli_cmd} bundle push --all --detached --json
    ```
    - Bundles up to **2 GiB** upload as a single asset to GitHub Private Releases.
    - Bundles between **2 GiB and 10 GB** automatically split into **1,900 MiB** parts.
@@ -40,15 +45,15 @@ and control project bundles and memory synchronization safely.
      Only pass `--gofile-consent` after the user explicitly agrees.
 3. **Download & restore a project bundle onto this machine:**
    ```bash
-   "{cli}" bundle pull <project_id> --source-os <windows|linux|macos> --dest "<local_folder>" --json
+   {cli_cmd} bundle pull <project_id> --source-os <windows|linux|macos> --dest "<local_folder>" --json
    ```
    - Preserves OS-specific dependency directories (`node_modules/`, `target/`, `.venv/`).
    - If local files are newer than the bundle, report them to the user before passing `--force --backup`.
    - Automatically saves `project_id <-> local_path` in `config.toml` and rewrites Antigravity memory paths.
 4. **Check background upload queue & sync health:**
    ```bash
-   "{cli}" queue status --json
-   "{cli}" status --json
+   {cli_cmd} queue status --json
+   {cli_cmd} status --json
    ```
 "#
     )
@@ -60,14 +65,32 @@ pub fn install_skill(paths: &AppPaths, cli_binary_path: &Path) -> Result<()> {
     atomic_write_str(&paths.skill_file(), &content)
 }
 
-/// Cleanly remove `~/.gemini/config/skills/agysync/` during uninstall (never touches other skills).
+/// Cleanly remove `~/.gemini/config/skills/agysync/SKILL.md` (and the directory only if empty),
+/// never following symlinks or deleting unrelated user files.
 pub fn uninstall_skill(paths: &AppPaths) -> Result<bool> {
     let dir = paths.skill_dir();
-    if !dir.exists() {
+    let Ok(meta) = fs::symlink_metadata(&dir) else {
         return Ok(false);
+    };
+    if meta.file_type().is_symlink() {
+        fs::remove_file(&dir)
+            .or_else(|_| fs::remove_dir(&dir))
+            .map_err(|e| AgySyncError::io_path(&dir, e))?;
+        return Ok(true);
     }
-    fs::remove_dir_all(&dir).map_err(|e| AgySyncError::io_path(&dir, e))?;
-    Ok(true)
+    let skill_file = paths.skill_file();
+    let mut removed = false;
+    if fs::symlink_metadata(&skill_file).is_ok() {
+        fs::remove_file(&skill_file).map_err(|e| AgySyncError::io_path(&skill_file, e))?;
+        removed = true;
+    }
+    if fs::read_dir(&dir)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir(&dir);
+    }
+    Ok(removed)
 }
 
 pub fn is_skill_installed(paths: &AppPaths) -> bool {

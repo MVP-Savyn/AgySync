@@ -150,8 +150,11 @@ where
     chunk_writer.finish()
 }
 
+const MAX_EXTRACTED_ENTRIES: usize = 500_000;
+const MAX_EXTRACTED_BYTES: u64 = 50 * 1024 * 1024 * 1024; // 50 GiB bomb guard
+
 /// Stream-decompress and verify chunked `.tar.zst` parts directly into `dest_dir`,
-/// guarding against ZipSlip / path-traversal entries.
+/// guarding against ZipSlip / path-traversal entries and decompression bombs.
 pub fn decompress_chunks_to_dir(
     parts: Vec<(PathBuf, Option<String>)>,
     expected_archive_sha256: Option<String>,
@@ -165,6 +168,7 @@ pub fn decompress_chunks_to_dir(
     let mut archive = Archive::new(decoder);
 
     let mut extracted_files = 0usize;
+    let mut extracted_bytes = 0u64;
     let entries = archive
         .entries()
         .map_err(|e| AgySyncError::Transfer(format!("Failed to read tar entries: {e}")))?;
@@ -179,6 +183,21 @@ pub fn decompress_chunks_to_dir(
 
         validate_safe_relative_path(&rel)?;
 
+        extracted_files += 1;
+        if extracted_files > MAX_EXTRACTED_ENTRIES {
+            return Err(AgySyncError::Transfer(
+                "Archive exceeded maximum allowed entry count".to_string(),
+            ));
+        }
+
+        let entry_size = entry.header().size().unwrap_or(0);
+        extracted_bytes = extracted_bytes.saturating_add(entry_size);
+        if extracted_bytes > MAX_EXTRACTED_BYTES {
+            return Err(AgySyncError::Transfer(
+                "Archive exceeded maximum allowed extracted size".to_string(),
+            ));
+        }
+
         let out_path = dest_dir.join(&rel);
         if entry.header().entry_type().is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| AgySyncError::io_path(&out_path, e))?;
@@ -189,7 +208,6 @@ pub fn decompress_chunks_to_dir(
             entry
                 .unpack(&out_path)
                 .map_err(|e| AgySyncError::Transfer(format!("Failed to unpack {}: {e}", rel.display())))?;
-            extracted_files += 1;
         }
     }
 

@@ -1,3 +1,6 @@
+use crate::config::redact_sensitive_text;
+#[cfg(target_os = "windows")]
+use crate::config::CREATE_NO_WINDOW;
 use crate::error::{AgySyncError, Result};
 use crate::vault_sync::Clock;
 use serde::{Deserialize, Serialize};
@@ -7,8 +10,7 @@ use std::process::{Command, Output};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_BACKUP_BRANCHES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitSummary {
@@ -117,11 +119,17 @@ impl GitEngine {
                 .unwrap_or(false);
 
         if dir_is_empty {
+            let existed_before = self.vault_dir.exists();
             if let Some(parent) = self.vault_dir.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| AgySyncError::io_path(parent, e))?;
             }
             let mut cmd = base_git_command(token);
-            cmd.arg("clone").arg(remote_url).arg(&self.vault_dir);
+            cmd.arg("clone")
+                .arg("--branch")
+                .arg(branch)
+                .arg("--single-branch")
+                .arg(remote_url)
+                .arg(&self.vault_dir);
             let out = cmd
                 .output()
                 .map_err(|e| AgySyncError::Git(format!("failed to invoke git clone: {e}")))?;
@@ -129,6 +137,10 @@ impl GitEngine {
                 // Ensure identity is configured inside cloned repo too.
                 self.ensure_initialized(branch, Some(remote_url))?;
                 return Ok(());
+            }
+            // Remove partial directory left by failed clone before initializing cleanly.
+            if !existed_before && self.vault_dir.exists() {
+                let _ = std::fs::remove_dir_all(&self.vault_dir);
             }
         }
 
@@ -234,8 +246,18 @@ impl GitEngine {
         let ts = clock.now().format("%Y%m%dT%H%M%SZ");
         let backup_branch = format!("backup/{safe_host}-{ts}");
 
+        // Preserve any uncommitted/untracked files before resetting so work is never silently wiped.
+        let dirty = self
+            .run_git(&["status", "--porcelain"], None)
+            .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+            .unwrap_or(false);
+        if dirty {
+            let _ = self.run_git(&["stash", "push", "-u", "-m", &backup_branch], None);
+        }
+
         if let Some(sha) = pre_rebase_head {
             let _ = self.run_git(&["branch", "-f", &backup_branch, &sha], None);
+            self.prune_old_backup_branches(MAX_BACKUP_BRANCHES);
         }
         self.run_git_checked(&["reset", "--hard", &format!("origin/{branch}")], None)?;
 
@@ -294,6 +316,29 @@ impl GitEngine {
         None
     }
 
+    fn prune_old_backup_branches(&self, keep: usize) {
+        let Ok(out) = self.run_git(
+            &[
+                "for-each-ref",
+                "--sort=-committerdate",
+                "--format=%(refname:short)",
+                "refs/heads/backup/",
+            ],
+            None,
+        ) else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        for old_branch in String::from_utf8_lossy(&out.stdout).lines().skip(keep) {
+            let trimmed = old_branch.trim();
+            if trimmed.starts_with("backup/") {
+                let _ = self.run_git(&["branch", "-D", trimmed], None);
+            }
+        }
+    }
+
     fn run_git(&self, args: &[&str], token: Option<&str>) -> Result<Output> {
         let mut cmd = base_git_command(token);
         cmd.current_dir(&self.vault_dir).args(args);
@@ -319,12 +364,20 @@ fn base_git_command(token: Option<&str>) -> Command {
     let mut cmd = Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd.env("GCM_INTERACTIVE", "never");
+    // Preserve raw Vault line endings across Windows/Linux/macOS (Git for Windows defaults to
+    // core.autocrlf=true globally, which rewrites LF blobs to CRLF on clone and causes false conflicts).
+    cmd.arg("-c").arg("core.autocrlf=false");
+    // Fail stalled HTTPS operations instead of holding SyncLock indefinitely.
+    cmd.arg("-c").arg("http.lowSpeedLimit=1000");
+    cmd.arg("-c").arg("http.lowSpeedTime=30");
 
     if let Some(tok) = token {
         if !tok.is_empty() {
+            // Pass ephemeral auth header via environment (Git >= 2.31) so the token never appears in argv.
             let encoded = base64_encode(format!("x-access-token:{tok}").as_bytes());
-            cmd.arg("-c")
-                .arg(format!("http.extraheader=AUTHORIZATION: basic {encoded}"));
+            cmd.env("GIT_CONFIG_COUNT", "1");
+            cmd.env("GIT_CONFIG_KEY_0", "http.extraheader");
+            cmd.env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {encoded}"));
         }
     }
 
@@ -338,11 +391,12 @@ fn base_git_command(token: Option<&str>) -> Command {
 
 fn stderr_or_stdout(out: &Output) -> String {
     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !err.is_empty() {
+    let raw = if !err.is_empty() {
         err
     } else {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
+    };
+    redact_sensitive_text(&raw)
 }
 
 fn sanitize_branch_segment(raw: &str) -> String {
@@ -477,5 +531,40 @@ mod tests {
             "from_linux\n"
         );
         assert!(!vault_a.recent_commits(5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn clone_or_init_preserves_lf_even_when_global_autocrlf_is_true() {
+        let tmp = TempDir::new().unwrap();
+        let fake_gitconfig = tmp.path().join("global.gitconfig");
+        std::fs::write(&fake_gitconfig, "[core]\n\tautocrlf = true\n").unwrap();
+
+        let bare_path = tmp.path().join("remote.git");
+        let remote_url = init_bare_remote(&bare_path);
+
+        let vault_a = GitEngine::new(tmp.path().join("vault_a"));
+        vault_a.ensure_initialized("main", Some(&remote_url)).unwrap();
+        atomic_write_str(&vault_a.vault_dir().join("lf.md"), "line1\nline2\n").unwrap();
+        assert!(vault_a.commit_all("seed lf").unwrap());
+        assert_eq!(vault_a.push("main", None).unwrap(), PushOutcome::Pushed);
+
+        let cloned_dir = tmp.path().join("vault_cloned");
+        let vault_b = GitEngine::new(&cloned_dir);
+        // Simulate Git for Windows default global autocrlf=true via -c override on a direct check.
+        let mut clone_cmd = base_git_command(None);
+        clone_cmd
+            .env("GIT_CONFIG_GLOBAL", &fake_gitconfig)
+            .arg("clone")
+            .arg("--branch")
+            .arg("main")
+            .arg("--single-branch")
+            .arg(&remote_url)
+            .arg(&cloned_dir);
+        let out = clone_cmd.output().unwrap();
+        assert!(out.status.success(), "{}", stderr_or_stdout(&out));
+        vault_b.ensure_initialized("main", Some(&remote_url)).unwrap();
+
+        let raw = std::fs::read(cloned_dir.join("lf.md")).unwrap();
+        assert_eq!(raw, b"line1\nline2\n", "git clone converted LF to CRLF");
     }
 }

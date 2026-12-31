@@ -96,6 +96,7 @@ pub fn run() {
             commands::connect_with_gh_cli,
             commands::disconnect_github,
             commands::resolve_conflict_item,
+            commands::resolve_all_conflicts,
             commands::get_projects_overview,
             commands::refresh_remote_transfers,
             commands::enqueue_project_upload,

@@ -9,7 +9,10 @@ use agysync_core::git_engine::GitEngine;
 use agysync_core::hooks::{are_hooks_installed, install_hooks, uninstall_hooks};
 use agysync_core::logging::{append_log, read_log_tail};
 use agysync_core::manifest::load_state;
-use agysync_core::models::{BundleProviderKind, BundleRecord, OsKind};
+use agysync_core::models::{AppSessionKind, BundleProviderKind, BundleRecord, OsKind};
+use agysync_core::opencode::{
+    discover_opencode_projects, is_opencode_detected, OpenCodeSyncOrchestrator,
+};
 use agysync_core::projects::{discover_projects, ProjectDiscoveryOptions};
 use agysync_core::providers::{
     download_bundle_to_dir, load_transfers_manifest, BundleDownloadResult, GitHubReleasesClient,
@@ -24,7 +27,7 @@ use agysync_core::queue::{
 use agysync_core::skill::{install_skill, is_skill_installed, uninstall_skill};
 use agysync_core::sync_orchestrator::SyncOrchestrator;
 use agysync_core::vault_sync::SystemClock;
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use fs2::FileExt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Read};
@@ -39,13 +42,32 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const DETACHED_FLAGS: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
 
+#[derive(Debug, Clone, Copy, ValueEnum, Default)]
+enum SessionArg {
+    #[default]
+    Antigravity,
+    Opencode,
+}
+
+impl From<SessionArg> for AppSessionKind {
+    fn from(v: SessionArg) -> Self {
+        match v {
+            SessionArg::Antigravity => AppSessionKind::Antigravity,
+            SessionArg::Opencode => AppSessionKind::OpenCode,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "agysync-cli",
     version,
-    about = "Headless Antigravity synchronization & project transfer engine"
+    about = "Headless Antigravity & OpenCode synchronization and project transfer engine"
 )]
 struct Cli {
+    /// Sync session to target (`antigravity` on `main`, or `opencode` on `OpenSync`)
+    #[arg(long, value_enum, global = true, default_value_t = SessionArg::Antigravity)]
+    session: SessionArg,
     #[command(subcommand)]
     command: Commands,
 }
@@ -245,27 +267,35 @@ enum WorkerAction {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let session: AppSessionKind = cli.session.into();
 
     match cli.command {
         Commands::Pull {
             quiet,
             timeout,
             hook_event,
-        } => handle_pull(quiet, timeout, hook_event.as_deref()),
+        } => handle_pull(session, quiet, timeout, hook_event.as_deref()),
         Commands::Push {
             detached,
             quiet,
             timeout,
             hook_event,
             internal_worker,
-        } => handle_push(detached, quiet, timeout, hook_event.as_deref(), internal_worker),
-        Commands::Sync { quiet, timeout } => handle_sync(quiet, timeout),
+        } => handle_push(
+            session,
+            detached,
+            quiet,
+            timeout,
+            hook_event.as_deref(),
+            internal_worker,
+        ),
+        Commands::Sync { quiet, timeout } => handle_sync(session, quiet, timeout),
         Commands::HookStop { quiet } => handle_hook_stop(quiet),
         Commands::SessionEnd { quiet, hook_event } => {
             handle_session_end(quiet, hook_event.as_deref())
         }
         Commands::Projects { action } => match action {
-            ProjectsAction::List { json } => handle_projects_list(json),
+            ProjectsAction::List { json } => handle_projects_list(session, json),
         },
         Commands::Bundle { action } => match action {
             BundleAction::Push {
@@ -275,7 +305,15 @@ fn main() -> ExitCode {
                 gofile_consent,
                 detached,
                 json,
-            } => handle_bundle_push(project_id, all, provider, gofile_consent, detached, json),
+            } => handle_bundle_push(
+                session,
+                project_id,
+                all,
+                provider,
+                gofile_consent,
+                detached,
+                json,
+            ),
             BundleAction::Pull {
                 project_id,
                 source_os,
@@ -283,19 +321,19 @@ fn main() -> ExitCode {
                 force,
                 backup,
                 json,
-            } => handle_bundle_pull(project_id, source_os, dest, force, backup, json),
+            } => handle_bundle_pull(session, project_id, source_os, dest, force, backup, json),
         },
         Commands::Queue { action } => match action {
-            QueueAction::Status { json } => handle_queue_status(json),
-            QueueAction::Cancel { job_id } => handle_queue_cancel(&job_id),
+            QueueAction::Status { json } => handle_queue_status(session, json),
+            QueueAction::Cancel { job_id } => handle_queue_cancel(session, &job_id),
             QueueAction::Retry {
                 job_id,
                 gofile_consent,
                 detached,
-            } => handle_queue_retry(&job_id, gofile_consent, detached),
+            } => handle_queue_retry(session, &job_id, gofile_consent, detached),
         },
         Commands::Worker { action } => match action {
-            WorkerAction::Run { quiet } => handle_worker_run(quiet),
+            WorkerAction::Run { quiet } => handle_worker_run(session, quiet),
         },
         Commands::Login {
             client_id,
@@ -304,7 +342,7 @@ fn main() -> ExitCode {
             install_hooks: should_install_hooks,
         } => handle_login(client_id, token, from_gh, should_install_hooks),
         Commands::Logout => handle_logout(),
-        Commands::Status { json } => handle_status(json),
+        Commands::Status { json } => handle_status(session, json),
         Commands::InstallHooks { cli_path } => handle_install_hooks(cli_path),
         Commands::UninstallHooks => handle_uninstall_hooks(),
         Commands::InstallSkill { cli_path } => handle_install_skill(cli_path),
@@ -325,8 +363,11 @@ fn read_hook_stdin_non_tty() -> String {
     if io::stdin().is_terminal() {
         return String::new();
     }
+    const MAX_HOOK_STDIN_BYTES: u64 = 1024 * 1024;
     let mut buf = String::new();
-    let _ = io::stdin().read_to_string(&mut buf);
+    let _ = io::stdin()
+        .take(MAX_HOOK_STDIN_BYTES)
+        .read_to_string(&mut buf);
     buf
 }
 
@@ -335,9 +376,17 @@ fn maybe_spawn_companion_gui(effective: &AppPaths) {
     if std::env::var("AGYSYNC_NO_COMPANION_GUI")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
-        || std::env::var("AGYSYNC_HOME").is_ok()
     {
         return;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Avoid launching a GUI window on headless Linux / SSH sessions.
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display {
+            return;
+        }
     }
 
     // Fast non-blocking check: if `agysync-gui` already holds `gui.lock`, nothing to do.
@@ -446,7 +495,7 @@ fn handle_hook_stop(_quiet: bool) -> ExitCode {
         }
 
         // 2. Existing detached Vault memory push (<50ms)
-        let _ = spawn_detached_push(10);
+        let _ = spawn_detached_push(AppSessionKind::Antigravity, 10);
     }
 
     // Strict protojson contract for Antigravity hooks.
@@ -493,21 +542,36 @@ fn handle_session_end(quiet: bool, hook_event: Option<&str>) -> ExitCode {
     }
 }
 
-fn handle_projects_list(as_json: bool) -> ExitCode {
+fn discover_session_projects(
+    effective: &AppPaths,
+    cfg: &agysync_core::SyncConfig,
+    transfers: &agysync_core::TransfersManifest,
+    opts: &ProjectDiscoveryOptions,
+) -> agysync_core::Result<Vec<agysync_core::DiscoveredProject>> {
+    match effective.session {
+        AppSessionKind::Antigravity => discover_projects(effective, cfg, Some(transfers), opts),
+        AppSessionKind::OpenCode => {
+            discover_opencode_projects(effective, cfg, Some(transfers), opts)
+        }
+    }
+}
+
+fn handle_projects_list(session: AppSessionKind, as_json: bool) -> ExitCode {
     let res = (|| -> agysync_core::Result<()> {
         let paths = AppPaths::detect()?;
         let cfg = load_config(&paths)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(session).with_config_overrides(&cfg);
         let transfers = load_transfers_manifest(&effective)?;
         let dirty = load_dirty_projects(&effective)?;
         let opts = ProjectDiscoveryOptions {
             current_os: Some(OsKind::current().as_str().to_string()),
             extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
         };
-        let projects = discover_projects(&effective, &cfg, Some(&transfers), &opts)?;
+        let projects = discover_session_projects(&effective, &cfg, &transfers, &opts)?;
 
         if as_json {
             let payload = serde_json::json!({
+                "session": session,
                 "current_os": OsKind::current().as_str(),
                 "projects": projects,
                 "remote_bundles": transfers.bundles,
@@ -551,6 +615,7 @@ fn handle_projects_list(as_json: bool) -> ExitCode {
 }
 
 fn handle_bundle_push(
+    session: AppSessionKind,
     project_id: Option<String>,
     all: bool,
     provider: Option<String>,
@@ -571,13 +636,13 @@ fn handle_bundle_push(
     let res = (|| -> agysync_core::Result<()> {
         let paths = AppPaths::detect()?;
         let cfg = load_config(&paths)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(session).with_config_overrides(&cfg);
         let transfers = load_transfers_manifest(&effective)?;
         let opts = ProjectDiscoveryOptions {
             current_os: Some(OsKind::current().as_str().to_string()),
             extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
         };
-        let projects = discover_projects(&effective, &cfg, Some(&transfers), &opts)?;
+        let projects = discover_session_projects(&effective, &cfg, &transfers, &opts)?;
 
         let selected: Vec<_> = if all {
             projects
@@ -654,6 +719,12 @@ fn handle_bundle_push(
                 summary.succeeded, summary.awaiting_consent, summary.failed
             );
         }
+        if summary.failed > 0 {
+            return Err(agysync_core::AgySyncError::Transfer(format!(
+                "{} upload job(s) failed",
+                summary.failed
+            )));
+        }
         Ok(())
     })();
 
@@ -667,6 +738,7 @@ fn handle_bundle_push(
 }
 
 fn handle_bundle_pull(
+    session: AppSessionKind,
     project_id: String,
     source_os: Option<String>,
     dest: Option<PathBuf>,
@@ -677,7 +749,7 @@ fn handle_bundle_pull(
     let res = (|| -> agysync_core::Result<()> {
         let paths = AppPaths::detect()?;
         let mut cfg = load_config(&paths)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(session).with_config_overrides(&cfg);
         let transfers = load_transfers_manifest(&effective)?;
 
         let bundle: BundleRecord = if let Some(os_name) = source_os {
@@ -810,16 +882,17 @@ fn handle_bundle_pull(
     }
 }
 
-fn handle_queue_status(as_json: bool) -> ExitCode {
+fn handle_queue_status(session: AppSessionKind, as_json: bool) -> ExitCode {
     let res = (|| -> agysync_core::Result<()> {
         let paths = AppPaths::detect()?;
         let cfg = load_config(&paths)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(session).with_config_overrides(&cfg);
         let queue = load_upload_queue(&effective)?;
         let dirty = load_dirty_projects(&effective)?;
 
         if as_json {
             println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                "session": session,
                 "active_uploads": agysync_core::has_active_uploads(&effective),
                 "jobs": queue.jobs,
                 "dirty_projects": dirty.projects,
@@ -851,8 +924,13 @@ fn handle_queue_status(as_json: bool) -> ExitCode {
     }
 }
 
-fn handle_queue_cancel(job_id: &str) -> ExitCode {
-    match AppPaths::detect().and_then(|p| cancel_upload_job(&p, job_id)) {
+fn handle_queue_cancel(session: AppSessionKind, job_id: &str) -> ExitCode {
+    let res = AppPaths::detect().and_then(|p| {
+        let cfg = load_config(&p).unwrap_or_default();
+        let effective = p.for_session(session).with_config_overrides(&cfg);
+        cancel_upload_job(&effective, job_id)
+    });
+    match res {
         Ok(true) => {
             println!("Canceled job {job_id}.");
             ExitCode::SUCCESS
@@ -868,11 +946,16 @@ fn handle_queue_cancel(job_id: &str) -> ExitCode {
     }
 }
 
-fn handle_queue_retry(job_id: &str, gofile_consent: bool, detached: bool) -> ExitCode {
+fn handle_queue_retry(
+    session: AppSessionKind,
+    job_id: &str,
+    gofile_consent: bool,
+    detached: bool,
+) -> ExitCode {
     let res = (|| -> agysync_core::Result<()> {
         let paths = AppPaths::detect()?;
         let cfg = load_config(&paths)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(session).with_config_overrides(&cfg);
         if gofile_consent {
             grant_gofile_consent_and_retry(&effective, job_id)?;
         } else {
@@ -884,7 +967,14 @@ fn handle_queue_retry(job_id: &str, gofile_consent: bool, detached: bool) -> Exi
         } else {
             let token = resolve_token_for_sync(&cfg);
             let endpoints = WorkerEndpoints::from_env();
-            let _ = process_upload_queue(&effective, &cfg, token.as_deref(), &endpoints, &SystemClock)?;
+            let summary =
+                process_upload_queue(&effective, &cfg, token.as_deref(), &endpoints, &SystemClock)?;
+            if summary.failed > 0 {
+                return Err(agysync_core::AgySyncError::Transfer(format!(
+                    "{} upload job(s) failed",
+                    summary.failed
+                )));
+            }
         }
         Ok(())
     })();
@@ -898,19 +988,23 @@ fn handle_queue_retry(job_id: &str, gofile_consent: bool, detached: bool) -> Exi
     }
 }
 
-fn handle_worker_run(quiet: bool) -> ExitCode {
+fn handle_worker_run(session: AppSessionKind, quiet: bool) -> ExitCode {
     let res = (|| -> agysync_core::Result<()> {
         let paths = AppPaths::detect()?;
         let cfg = load_config(&paths)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(session).with_config_overrides(&cfg);
         let token = resolve_token_for_sync(&cfg);
         let endpoints = WorkerEndpoints::from_env();
         let summary =
             process_upload_queue(&effective, &cfg, token.as_deref(), &endpoints, &SystemClock)?;
         if !quiet {
             println!(
-                "Worker finished: processed={}, succeeded={}, awaiting_consent={}, failed={}",
-                summary.processed, summary.succeeded, summary.awaiting_consent, summary.failed
+                "Worker ({}) finished: processed={}, succeeded={}, awaiting_consent={}, failed={}",
+                session.as_str(),
+                summary.processed,
+                summary.succeeded,
+                summary.awaiting_consent,
+                summary.failed
             );
         }
         Ok(())
@@ -932,7 +1026,12 @@ fn handle_worker_run(quiet: bool) -> ExitCode {
     }
 }
 
-fn handle_pull(quiet: bool, timeout: u64, hook_event: Option<&str>) -> ExitCode {
+fn handle_pull(
+    session: AppSessionKind,
+    quiet: bool,
+    timeout: u64,
+    hook_event: Option<&str>,
+) -> ExitCode {
     let silent_exit_zero = quiet || hook_event.is_some();
     let res = (|| -> agysync_core::Result<agysync_core::SyncReport> {
         let paths = AppPaths::detect()?;
@@ -942,14 +1041,24 @@ fn handle_pull(quiet: bool, timeout: u64, hook_event: Option<&str>) -> ExitCode 
             maybe_spawn_companion_gui(&effective);
         }
         let token = resolve_token_for_sync(&cfg);
-        SyncOrchestrator::pull(
-            &paths,
-            &cfg,
-            OsKind::current(),
-            token.as_deref(),
-            Duration::from_secs(timeout),
-            &SystemClock,
-        )
+        match session {
+            AppSessionKind::Antigravity => SyncOrchestrator::pull(
+                &paths,
+                &cfg,
+                OsKind::current(),
+                token.as_deref(),
+                Duration::from_secs(timeout),
+                &SystemClock,
+            ),
+            AppSessionKind::OpenCode => OpenCodeSyncOrchestrator::pull(
+                &paths,
+                &cfg,
+                OsKind::current(),
+                token.as_deref(),
+                Duration::from_secs(timeout),
+                &SystemClock,
+            ),
+        }
     })();
 
     match res {
@@ -986,6 +1095,7 @@ fn handle_pull(quiet: bool, timeout: u64, hook_event: Option<&str>) -> ExitCode 
 }
 
 fn handle_push(
+    session: AppSessionKind,
     detached: bool,
     quiet: bool,
     timeout: u64,
@@ -993,7 +1103,7 @@ fn handle_push(
     internal_worker: bool,
 ) -> ExitCode {
     if detached && !internal_worker {
-        if let Err(e) = spawn_detached_push(timeout) {
+        if let Err(e) = spawn_detached_push(session, timeout) {
             if let Ok(paths) = AppPaths::detect() {
                 append_log(&paths, "ERROR", &format!("Failed to spawn detached push: {e}"));
             }
@@ -1013,14 +1123,25 @@ fn handle_push(
         let paths = AppPaths::detect()?;
         let cfg = load_config(&paths)?;
         let token = resolve_token_for_sync(&cfg);
-        SyncOrchestrator::push(
-            &paths,
-            &cfg,
-            OsKind::current(),
-            token.as_deref(),
-            Duration::from_secs(timeout),
-            &SystemClock,
-        )
+        match session {
+            AppSessionKind::Antigravity => SyncOrchestrator::push(
+                &paths,
+                &cfg,
+                OsKind::current(),
+                token.as_deref(),
+                Duration::from_secs(timeout),
+                &SystemClock,
+            ),
+            AppSessionKind::OpenCode => OpenCodeSyncOrchestrator::push(
+                &paths,
+                &cfg,
+                OsKind::current(),
+                token.as_deref(),
+                Duration::from_secs(timeout),
+                &SystemClock,
+                "cli-push",
+            ),
+        }
     })();
 
     match res {
@@ -1056,10 +1177,12 @@ fn handle_push(
     }
 }
 
-fn spawn_detached_push(timeout: u64) -> std::io::Result<()> {
+fn spawn_detached_push(session: AppSessionKind, timeout: u64) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.args([
+        "--session",
+        session.as_str(),
         "push",
         "--quiet",
         "--internal-worker",
@@ -1079,19 +1202,30 @@ fn spawn_detached_push(timeout: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-fn handle_sync(quiet: bool, timeout: u64) -> ExitCode {
+fn handle_sync(session: AppSessionKind, quiet: bool, timeout: u64) -> ExitCode {
     let res = (|| -> agysync_core::Result<agysync_core::SyncReport> {
         let paths = AppPaths::detect()?;
         let cfg = load_config(&paths)?;
         let token = resolve_token_for_sync(&cfg);
-        SyncOrchestrator::sync_now(
-            &paths,
-            &cfg,
-            OsKind::current(),
-            token.as_deref(),
-            Duration::from_secs(timeout),
-            &SystemClock,
-        )
+        match session {
+            AppSessionKind::Antigravity => SyncOrchestrator::sync_now(
+                &paths,
+                &cfg,
+                OsKind::current(),
+                token.as_deref(),
+                Duration::from_secs(timeout),
+                &SystemClock,
+            ),
+            AppSessionKind::OpenCode => OpenCodeSyncOrchestrator::sync_now(
+                &paths,
+                &cfg,
+                OsKind::current(),
+                token.as_deref(),
+                Duration::from_secs(timeout),
+                &SystemClock,
+                "cli-sync",
+            ),
+        }
     })();
 
     match res {
@@ -1203,9 +1337,16 @@ fn handle_login(
 
 fn handle_logout() -> ExitCode {
     let store = KeyringSecretStore::default();
-    match store.delete_token() {
+    let token_res = store.delete_token();
+    if let Ok(paths) = AppPaths::detect() {
+        let _ = agysync_core::config::update_config(&paths, |cfg| {
+            cfg.auth.github_username = None;
+            cfg.auth.github_avatar_url = None;
+        });
+    }
+    match token_res {
         Ok(()) => {
-            println!("Removed GitHub token from OS keyring.");
+            println!("Removed GitHub token from OS keyring and cleared saved session.");
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -1217,37 +1358,57 @@ fn handle_logout() -> ExitCode {
 
 fn handle_uninstall_cleanup() -> ExitCode {
     if let Ok(paths) = AppPaths::detect() {
-        let effective = load_config(&paths)
-            .map(|c| paths.with_config_overrides(&c))
-            .unwrap_or(paths);
-        let _ = uninstall_hooks(&effective);
-        let _ = uninstall_skill(&effective);
-        let _ = fs::remove_file(effective.upload_queue_file());
-        let _ = fs::remove_file(effective.dirty_projects_file());
-        let _ = fs::remove_file(effective.worker_lock_file());
-        let _ = fs::remove_dir_all(effective.staging_dir());
+        let cfg = load_config(&paths).unwrap_or_default();
+        for sess in [AppSessionKind::Antigravity, AppSessionKind::OpenCode] {
+            let effective = paths.for_session(sess).with_config_overrides(&cfg);
+            if sess == AppSessionKind::Antigravity {
+                let _ = uninstall_hooks(&effective);
+                let _ = uninstall_skill(&effective);
+            }
+            if agysync_core::queue::is_worker_running(&effective) {
+                eprintln!(
+                    "Warning: upload worker for {} is still active; skipping queue/staging cleanup.",
+                    sess.as_str()
+                );
+                continue;
+            }
+            let _ = fs::remove_file(effective.upload_queue_file());
+            let _ = fs::remove_file(effective.dirty_projects_file());
+            let staging = effective.staging_dir();
+            if let Ok(meta) = fs::symlink_metadata(&staging) {
+                if meta.file_type().is_symlink() {
+                    let _ = fs::remove_file(&staging).or_else(|_| fs::remove_dir(&staging));
+                } else if meta.is_dir() {
+                    let _ = fs::remove_dir_all(&staging);
+                }
+            }
+        }
     }
     let store = KeyringSecretStore::default();
     let _ = store.delete_token();
-    println!("agysync uninstall cleanup finished (Antigravity user data untouched).");
+    println!("agysync uninstall cleanup finished (Antigravity & OpenCode user data untouched).");
     ExitCode::SUCCESS
 }
 
-fn handle_status(as_json: bool) -> ExitCode {
+fn handle_status(session: AppSessionKind, as_json: bool) -> ExitCode {
     let res = (|| -> agysync_core::Result<()> {
         let paths = AppPaths::detect()?;
         let cfg = load_config(&paths)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(session).with_config_overrides(&cfg);
         let state = load_state(&effective)?;
         let git = GitEngine::new(&effective.vault_dir);
         let commits = git.recent_commits(10).unwrap_or_default();
         let hooks = are_hooks_installed(&effective).unwrap_or(false);
         let skill = is_skill_installed(&effective);
+        let opencode_ready = is_opencode_detected(&effective);
         let has_token = resolve_token_for_sync(&cfg).is_some();
         let queue = load_upload_queue(&effective).unwrap_or_default();
 
         if as_json {
             let payload = serde_json::json!({
+                "session": session,
+                "branch": cfg.branch_for(session),
+                "opencode_detected": opencode_ready,
                 "health": state.health,
                 "paused": cfg.paused,
                 "authenticated": has_token,

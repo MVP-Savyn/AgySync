@@ -14,11 +14,11 @@ pub use transfers_manifest::{
 };
 
 use crate::bundler::{archive_project_streaming, ArchiveOptions};
-use crate::config::AppPaths;
+use crate::config::{sanitize_slug, AppPaths};
 use crate::error::{AgySyncError, Result};
 use crate::models::{
-    BundlePart, BundleProviderKind, BundleRecord, DiscoveredProject, GithubBundleRef, OsKind,
-    SyncConfig, TransferConfig,
+    AppSessionKind, BundlePart, BundleProviderKind, BundleRecord, DiscoveredProject,
+    GithubBundleRef, OsKind, SyncConfig, TransferConfig,
 };
 use crate::vault_sync::Clock;
 use std::fs;
@@ -213,12 +213,17 @@ where
                 );
             }
             let tag = format!(
-                "bundle-{}-{}-{}",
-                req.project.project_id,
+                "{}-{}-{}-{}",
+                effective.session.release_prefix(),
+                sanitize_slug(&req.project.project_id),
                 req.os.as_str(),
-                now.timestamp()
+                now.timestamp_millis()
             );
-            let title = format!("{} ({})", req.project.name, req.os.as_str());
+            let title = if effective.session == AppSessionKind::OpenCode {
+                format!("[OpenSync] {} ({})", req.project.name, req.os.as_str())
+            } else {
+                format!("{} ({})", req.project.name, req.os.as_str())
+            };
             let body = format!(
                 "Project bundle `{}` from `{}` ({}) — {} bytes, {} part(s).",
                 req.project.project_id,
@@ -299,22 +304,30 @@ where
             )
         }
         ProviderSelection::GofileApproved => {
-            let mut first_ref = None;
+            let mut first_ref: Option<crate::models::GofileBundleRef> = None;
+            let mut uploaded_refs: Vec<crate::models::GofileBundleRef> = Vec::new();
             let mut uploaded = Vec::with_capacity(archive.parts.len());
 
             for (idx, chunk) in archive.parts.iter().enumerate() {
                 let (folder_opt, token_opt) = match &first_ref {
-                    Some(r) => {
-                        let r: &crate::models::GofileBundleRef = r;
-                        (Some(r.folder_id.as_str()), Some(r.guest_token.as_str()))
-                    }
+                    Some(r) => (Some(r.folder_id.as_str()), Some(r.guest_token.as_str())),
                     None => (None, None),
                 };
-                let uploaded_ref = gofile_client.upload_file(&chunk.path, folder_opt, token_opt)?;
+                let uploaded_ref = match gofile_client.upload_file(&chunk.path, folder_opt, token_opt)
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        for prev_ref in &uploaded_refs {
+                            let _ = gofile_client.delete_previous_bundle(prev_ref);
+                        }
+                        return Err(e);
+                    }
+                };
                 let download_page = uploaded_ref.download_page.clone();
                 if first_ref.is_none() {
-                    first_ref = Some(uploaded_ref);
+                    first_ref = Some(uploaded_ref.clone());
                 }
+                uploaded_refs.push(uploaded_ref);
                 uploaded.push(BundlePart {
                     index: chunk.index,
                     filename: chunk.filename.clone(),
@@ -378,16 +391,25 @@ pub fn cleanup_previous_same_os_bundle(
                 (&prev.github, github_token, config.git.remote_url.as_deref())
             {
                 if let Ok((owner, repo)) = parse_github_owner_repo(remote_url) {
-                    let _ = gh_client.delete_release_and_tag(&owner, &repo, prev_gh, token);
-                    return true;
+                    return gh_client
+                        .delete_release_and_tag(&owner, &repo, prev_gh, token)
+                        .is_ok();
                 }
             }
             false
         }
         BundleProviderKind::Gofile => {
             if let Some(prev_gf) = &prev.gofile {
-                let _ = gofile_client.delete_previous_bundle(prev_gf);
-                return true;
+                // Delete the whole folder when available so multipart Gofile uploads leave no orphaned parts.
+                let target = if !prev_gf.folder_id.is_empty() {
+                    crate::models::GofileBundleRef {
+                        file_id: prev_gf.folder_id.clone(),
+                        ..prev_gf.clone()
+                    }
+                } else {
+                    prev_gf.clone()
+                };
+                return gofile_client.delete_previous_bundle(&target).is_ok();
             }
             false
         }
@@ -506,22 +528,30 @@ pub fn download_bundle_to_dir(
             let gofile_ref = bundle.gofile.as_ref().ok_or_else(|| {
                 AgySyncError::Transfer("Gofile bundle metadata is missing".to_string())
             })?;
-            let first = bundle.parts.first().ok_or_else(|| {
-                AgySyncError::Transfer("Gofile bundle has no parts".to_string())
-            })?;
-            match gofile_client.download_file_or_fallback(
-                gofile_ref,
-                &first.filename,
-                &first.sha256,
-                dest_dir,
-            )? {
-                GofileDownloadOutcome::Downloaded(path) => Ok(BundleDownloadResult::ReadyParts(
-                    vec![(path, Some(first.sha256.clone()))],
-                )),
-                fallback @ GofileDownloadOutcome::ManualBrowserFallback { .. } => {
-                    Ok(BundleDownloadResult::NeedsBrowserFallback(fallback))
+            if bundle.parts.is_empty() {
+                return Err(AgySyncError::Transfer(
+                    "Gofile bundle has no parts".to_string(),
+                ));
+            }
+            let mut sorted = bundle.parts.clone();
+            sorted.sort_by_key(|p| p.index);
+            let mut ready = Vec::with_capacity(sorted.len());
+            for part in &sorted {
+                match gofile_client.download_file_or_fallback(
+                    gofile_ref,
+                    &part.filename,
+                    &part.sha256,
+                    dest_dir,
+                )? {
+                    GofileDownloadOutcome::Downloaded(path) => {
+                        ready.push((path, Some(part.sha256.clone())));
+                    }
+                    fallback @ GofileDownloadOutcome::ManualBrowserFallback { .. } => {
+                        return Ok(BundleDownloadResult::NeedsBrowserFallback(fallback));
+                    }
                 }
             }
+            Ok(BundleDownloadResult::ReadyParts(ready))
         }
     }
 }

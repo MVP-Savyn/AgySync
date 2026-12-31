@@ -1,16 +1,22 @@
 use agysync_core::auth::{resolve_active_token_or_recover, KeyringSecretStore};
-use agysync_core::config::{load_config, save_config, AppPaths};
+use agysync_core::config::{load_config, update_config, AppPaths};
+#[cfg(target_os = "windows")]
+use agysync_core::config::CREATE_NO_WINDOW;
 use agysync_core::manifest::load_state;
-use agysync_core::models::{OsKind, TrayHealth, UploadJobStatus};
+use agysync_core::models::{AppSessionKind, OsKind, TrayHealth, UploadJobStatus, UploadQueueFile};
+use agysync_core::opencode::{is_opencode_detected, OpenCodeSyncOrchestrator};
+use agysync_core::providers::record_local_machine_presence;
 use agysync_core::queue::{
     has_active_uploads, is_worker_running, load_upload_queue, process_upload_queue_with_callback,
     recover_orphaned_jobs, WorkerEndpoints,
 };
 use agysync_core::sync_orchestrator::SyncOrchestrator;
 use agysync_core::vault_sync::SystemClock;
+use serde::Serialize;
 use std::fs;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -20,12 +26,52 @@ use tauri::{AppHandle, Emitter, Manager};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[derive(Clone, Serialize)]
+pub struct SessionQueueEvent {
+    pub session: AppSessionKind,
+    pub queue: UploadQueueFile,
+}
 
 pub const TRAY_ID: &str = "agysync-tray";
 
 static EXIT_AFTER_UPLOADS_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TRAY_SYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static WORKER_SPAWN_AGY: AtomicBool = AtomicBool::new(false);
+static WORKER_SPAWN_OC: AtomicBool = AtomicBool::new(false);
+static PAUSE_MENU_ITEM: Mutex<Option<MenuItem<tauri::Wry>>> = Mutex::new(None);
+
+pub fn clear_exit_after_uploads_request() {
+    EXIT_AFTER_UPLOADS_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+pub fn set_pause_menu_label(paused: bool) {
+    if let Ok(guard) = PAUSE_MENU_ITEM.lock() {
+        if let Some(item) = guard.as_ref() {
+            let _ = item.set_text(if paused {
+                "Reanudar sincronización"
+            } else {
+                "Pausar sincronización"
+            });
+        }
+    }
+}
+
+pub fn compute_current_tray_health(paths: &AppPaths, cfg: &agysync_core::SyncConfig) -> TrayHealth {
+    let any_active = [AppSessionKind::Antigravity, AppSessionKind::OpenCode]
+        .into_iter()
+        .any(|s| {
+            let eff = paths.for_session(s).with_config_overrides(cfg);
+            has_active_uploads(&eff)
+        });
+    if any_active {
+        return TrayHealth::Syncing;
+    }
+    if cfg.paused {
+        return TrayHealth::Paused;
+    }
+    let eff = paths.with_config_overrides(cfg);
+    load_state(&eff).map(|s| s.health).unwrap_or(TrayHealth::Synced)
+}
 
 pub fn setup_tray(
     app: &AppHandle,
@@ -61,6 +107,10 @@ pub fn setup_tray(
     )?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
+
+    if let Ok(mut guard) = PAUSE_MENU_ITEM.lock() {
+        *guard = Some(pause_resume.clone());
+    }
 
     let menu = Menu::with_items(
         app,
@@ -98,12 +148,19 @@ pub fn setup_tray(
             "open_projects" => show_main_window(app, Some("projects")),
             "view_history" => show_main_window(app, Some("history")),
             "sync_now" => {
+                if TRAY_SYNC_IN_FLIGHT
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
                 let handle = app.clone();
                 std::thread::spawn(move || {
                     update_tray_health(&handle, TrayHealth::Syncing);
                     let res = (|| -> agysync_core::Result<TrayHealth> {
                         let paths = AppPaths::detect()?;
-                        let cfg = load_config(&paths)?;
+                        let mut cfg = load_config(&paths)?;
+                        let machine_id = agysync_core::config::ensure_persisted_machine_id(&paths, &mut cfg);
                         let store = KeyringSecretStore::default();
                         let token = resolve_active_token_or_recover(
                             &store,
@@ -117,7 +174,47 @@ pub fn setup_tray(
                             Duration::from_secs(10),
                             &SystemClock,
                         )?;
-                        Ok(if !rep.conflicts.is_empty() {
+                        let mut oc_failed = false;
+                        if cfg.opencode.enabled
+                            && is_opencode_detected(&paths)
+                            && OpenCodeSyncOrchestrator::sync_now(
+                                &paths,
+                                &cfg,
+                                OsKind::current(),
+                                token.as_deref(),
+                                Duration::from_secs(10),
+                                &SystemClock,
+                                "tray-sync",
+                            )
+                            .is_err()
+                        {
+                            oc_failed = true;
+                        }
+                        if token.is_some() {
+                            let eff = paths.with_config_overrides(&cfg);
+                            let local_ids: std::collections::BTreeSet<String> =
+                                agysync_core::projects::discover_projects(
+                                    &eff,
+                                    &cfg,
+                                    None,
+                                    &agysync_core::projects::ProjectDiscoveryOptions {
+                                        current_os: Some(OsKind::current().as_str().to_string()),
+                                        extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
+                                    },
+                                )
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|p| p.project_id)
+                                .collect();
+                            let _ = record_local_machine_presence(
+                                &eff,
+                                &cfg,
+                                token.as_deref(),
+                                &machine_id,
+                                &local_ids,
+                            );
+                        }
+                        Ok(if !rep.conflicts.is_empty() || oc_failed {
                             TrayHealth::ConflictOrError
                         } else if rep.pending_remote_push {
                             TrayHealth::OfflineQueued
@@ -126,23 +223,17 @@ pub fn setup_tray(
                         })
                     })();
                     let health = res.unwrap_or(TrayHealth::ConflictOrError);
+                    TRAY_SYNC_IN_FLIGHT.store(false, Ordering::SeqCst);
                     update_tray_health(&handle, health);
                     let _ = handle.emit("agysync:refresh", ());
                 });
             }
             "toggle_pause" => {
                 if let Ok(paths) = AppPaths::detect() {
-                    if let Ok(mut cfg) = load_config(&paths) {
-                        cfg.paused = !cfg.paused;
-                        let _ = save_config(&paths, &cfg);
-                        update_tray_health(
-                            app,
-                            if cfg.paused {
-                                TrayHealth::Paused
-                            } else {
-                                TrayHealth::Synced
-                            },
-                        );
+                    if let Ok(cfg) = update_config(&paths, |c| c.paused = !c.paused) {
+                        set_pause_menu_label(cfg.paused);
+                        let health = compute_current_tray_health(&paths, &cfg);
+                        update_tray_health(app, health);
                         let _ = app.emit("agysync:refresh", ());
                     }
                 }
@@ -150,8 +241,13 @@ pub fn setup_tray(
             "quit" => {
                 if let Ok(paths) = AppPaths::detect() {
                     if let Ok(cfg) = load_config(&paths) {
-                        let eff = paths.with_config_overrides(&cfg);
-                        if has_active_uploads(&eff) && cfg.transfers.auto_exit_after_uploads {
+                        let any_active = [AppSessionKind::Antigravity, AppSessionKind::OpenCode]
+                            .into_iter()
+                            .any(|s| {
+                                let eff = paths.for_session(s).with_config_overrides(&cfg);
+                                has_active_uploads(&eff)
+                            });
+                        if any_active && cfg.transfers.auto_exit_after_uploads {
                             EXIT_AFTER_UPLOADS_REQUESTED.store(true, Ordering::SeqCst);
                             update_tray_with_tooltip(
                                 app,
@@ -183,45 +279,78 @@ pub fn update_tray_with_tooltip(app: &AppHandle, health: TrayHealth, tooltip: &s
     }
 }
 
-/// Drain `~/.agysync/upload_queue.json` directly inside a background thread of the GUI process
-/// (avoiding external CLI worker spawn overhead and delivering zero-latency live progress events
-/// to the Svelte UI). Coordinates safely with CLI hooks via `worker.lock`.
-pub fn ensure_in_process_upload_worker(app: &AppHandle) {
+/// Drain `upload_queue.json` for a specific session directly inside a background thread of the GUI
+/// process (avoiding external CLI worker spawn overhead and delivering zero-latency live progress
+/// events to the Svelte UI). Coordinates safely with CLI hooks via `worker.lock`.
+pub fn ensure_in_process_upload_worker(app: &AppHandle, session: AppSessionKind) {
+    let flag = match session {
+        AppSessionKind::Antigravity => &WORKER_SPAWN_AGY,
+        AppSessionKind::OpenCode => &WORKER_SPAWN_OC,
+    };
+    if flag
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
     let Ok(paths) = AppPaths::detect() else {
+        flag.store(false, Ordering::SeqCst);
         return;
     };
     let Ok(cfg) = load_config(&paths) else {
+        flag.store(false, Ordering::SeqCst);
         return;
     };
-    let eff = paths.with_config_overrides(&cfg);
+    let sess_paths = paths.for_session(session);
+    let eff = sess_paths.with_config_overrides(&cfg);
     if is_worker_running(&eff) {
+        flag.store(false, Ordering::SeqCst);
         return;
     }
 
     let handle = app.clone();
     std::thread::spawn(move || {
+        let _guard = scopeguard_reset(flag);
         let Ok(paths) = AppPaths::detect() else {
             return;
         };
         let Ok(cfg) = load_config(&paths) else {
             return;
         };
+        let sess_paths = paths.for_session(session);
         let store = KeyringSecretStore::default();
         let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
         let endpoints = WorkerEndpoints::from_env();
         let emit_handle = handle.clone();
         let _ = process_upload_queue_with_callback(
-            &paths,
+            &sess_paths,
             &cfg,
             token.as_deref(),
             &endpoints,
             &SystemClock,
             Some(&move |queue| {
-                let _ = emit_handle.emit("agysync:queue-update", queue);
+                let _ = emit_handle.emit(
+                    "agysync:queue-update",
+                    SessionQueueEvent {
+                        session,
+                        queue: queue.clone(),
+                    },
+                );
             }),
         );
         let _ = handle.emit("agysync:refresh", ());
     });
+}
+
+struct AtomicFlagReset(&'static AtomicBool);
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+fn scopeguard_reset(flag: &'static AtomicBool) -> AtomicFlagReset {
+    AtomicFlagReset(flag)
 }
 
 /// Persistent background monitor that reflects detached upload worker progress in the System Tray,
@@ -230,11 +359,14 @@ pub fn ensure_in_process_upload_worker(app: &AppHandle) {
 fn spawn_upload_queue_monitor(app: AppHandle, companion_mode: bool) {
     std::thread::spawn(move || {
         let mut was_uploading = false;
-        let mut last_signature = String::new();
-        let mut last_done_count: usize = 0;
+        let mut last_sig_agy = String::new();
+        let mut last_sig_oc = String::new();
+        let mut last_done_agy: usize = 0;
+        let mut last_done_oc: usize = 0;
         let started_at = Instant::now();
         let mut last_companion_check = Instant::now();
         let mut saw_antigravity_alive = false;
+        let mut recovered_once = false;
 
         loop {
             let sleep_ms = if was_uploading { 350 } else { 1500 };
@@ -254,57 +386,83 @@ fn spawn_upload_queue_monitor(app: AppHandle, companion_mode: bool) {
             let Ok(cfg) = load_config(&paths) else {
                 continue;
             };
-            let eff = paths.with_config_overrides(&cfg);
-            let _ = recover_orphaned_jobs(&eff);
-            let Ok(queue) = load_upload_queue(&eff) else {
-                continue;
-            };
 
-            let has_pending = queue
-                .jobs
-                .iter()
-                .any(|j| j.status == UploadJobStatus::Pending);
-            if has_pending && !is_worker_running(&eff) {
-                ensure_in_process_upload_worker(&app);
-            }
+            let mut active_jobs = Vec::new();
+            let mut has_failed_or_consent = false;
 
-            let active_jobs: Vec<_> = queue
-                .jobs
-                .iter()
-                .filter(|j| j.status.is_active())
-                .collect();
+            for (sess, last_sig, last_done) in [
+                (AppSessionKind::Antigravity, &mut last_sig_agy, &mut last_done_agy),
+                (AppSessionKind::OpenCode, &mut last_sig_oc, &mut last_done_oc),
+            ] {
+                let eff = paths.for_session(sess).with_config_overrides(&cfg);
+                if !recovered_once {
+                    let _ = recover_orphaned_jobs(&eff);
+                }
+                let Ok(queue) = load_upload_queue(&eff) else {
+                    continue;
+                };
 
-            let signature = queue
-                .jobs
-                .iter()
-                .map(|j| {
-                    format!(
-                        "{}:{:?}:{}:{}:{}:{}",
-                        j.job_id,
+                let has_pending = queue
+                    .jobs
+                    .iter()
+                    .any(|j| j.status == UploadJobStatus::Pending);
+                if has_pending && !is_worker_running(&eff) {
+                    ensure_in_process_upload_worker(&app, sess);
+                }
+
+                let sig = queue
+                    .jobs
+                    .iter()
+                    .map(|j| {
+                        format!(
+                            "{}:{:?}:{}:{}:{}:{}",
+                            j.job_id,
+                            j.status,
+                            j.bytes_processed,
+                            j.total_bytes,
+                            j.parts_uploaded,
+                            j.updated_at.timestamp()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|");
+
+                let done_count = queue
+                    .jobs
+                    .iter()
+                    .filter(|j| j.status == UploadJobStatus::Done)
+                    .count();
+
+                if sig != *last_sig {
+                    *last_sig = sig;
+                    let _ = app.emit(
+                        "agysync:queue-update",
+                        SessionQueueEvent {
+                            session: sess,
+                            queue: queue.clone(),
+                        },
+                    );
+                    if done_count > *last_done {
+                        let _ = app.emit("agysync:refresh", ());
+                    }
+                }
+                *last_done = done_count;
+
+                if queue.jobs.iter().any(|j| {
+                    matches!(
                         j.status,
-                        j.bytes_processed,
-                        j.total_bytes,
-                        j.parts_uploaded,
-                        j.updated_at.timestamp()
+                        UploadJobStatus::Failed | UploadJobStatus::AwaitingGofileConsent
                     )
-                })
-                .collect::<Vec<_>>()
-                .join("|");
-
-            let done_count = queue
-                .jobs
-                .iter()
-                .filter(|j| j.status == UploadJobStatus::Done)
-                .count();
-
-            if signature != last_signature {
-                last_signature = signature;
-                let _ = app.emit("agysync:queue-update", &queue);
-                if done_count > last_done_count {
-                    let _ = app.emit("agysync:refresh", ());
+                }) {
+                    has_failed_or_consent = true;
+                }
+                for j in queue.jobs {
+                    if j.status.is_active() {
+                        active_jobs.push(j);
+                    }
                 }
             }
-            last_done_count = done_count;
+            recovered_once = true;
 
             if !active_jobs.is_empty() {
                 was_uploading = true;
@@ -347,18 +505,12 @@ fn spawn_upload_queue_monitor(app: AppHandle, companion_mode: bool) {
                 update_tray_with_tooltip(&app, TrayHealth::Syncing, &tooltip);
             } else if was_uploading {
                 was_uploading = false;
-                let has_failed_or_consent = queue.jobs.iter().any(|j| {
-                    matches!(
-                        j.status,
-                        UploadJobStatus::Failed | UploadJobStatus::AwaitingGofileConsent
-                    )
-                });
                 let next_health = if has_failed_or_consent {
                     TrayHealth::ConflictOrError
                 } else if cfg.paused {
                     TrayHealth::Paused
                 } else {
-                    load_state(&eff)
+                    load_state(&paths.with_config_overrides(&cfg))
                         .map(|s| s.health)
                         .unwrap_or(TrayHealth::Synced)
                 };
@@ -379,6 +531,9 @@ fn spawn_upload_queue_monitor(app: AppHandle, companion_mode: bool) {
                     app.exit(0);
                     break;
                 }
+            } else if EXIT_AFTER_UPLOADS_REQUESTED.load(Ordering::SeqCst) {
+                app.exit(0);
+                break;
             } else if companion_mode && last_companion_check.elapsed() >= Duration::from_secs(8) {
                 last_companion_check = Instant::now();
                 // Companion lifecycle: stay alive silently in tray while Antigravity is open,
@@ -422,8 +577,9 @@ fn is_antigravity_process_running() -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        // Match exact executable name (`-x`) instead of substring match against arbitrary commands.
         Command::new("pgrep")
-            .args(["-i", "antigravity"])
+            .args(["-x", "-i", "antigravity"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

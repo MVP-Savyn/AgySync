@@ -1,6 +1,7 @@
 use crate::error::{AgySyncError, Result};
 use crate::models::SanitizerConfig;
-use regex::{Regex, RegexSet};
+use regex::{Captures, Regex, RegexSet};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 struct BuiltinRule {
@@ -30,6 +31,18 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
         pattern: r"\bgithub_pat_[A-Za-z0-9_]{30,}\b",
     },
     BuiltinRule {
+        name: "gitlab_pat",
+        pattern: r"\bglpat-[A-Za-z0-9_-]{20,}\b",
+    },
+    BuiltinRule {
+        name: "huggingface_token",
+        pattern: r"\bhf_[A-Za-z0-9]{25,}\b",
+    },
+    BuiltinRule {
+        name: "stripe_secret_key",
+        pattern: r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}\b",
+    },
+    BuiltinRule {
         name: "sk_secret_key",
         pattern: r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b",
     },
@@ -40,6 +53,14 @@ const BUILTIN_RULES: &[BuiltinRule] = &[
     BuiltinRule {
         name: "slack_token",
         pattern: r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b",
+    },
+    BuiltinRule {
+        name: "jwt_token",
+        pattern: r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+    },
+    BuiltinRule {
+        name: "url_basic_auth",
+        pattern: r"(?i)https?://[^/\s:@]+:[^/\s@]+@[^\s]+",
     },
 ];
 
@@ -85,6 +106,7 @@ impl SanitizeResult {
 pub struct Sanitizer {
     enabled: bool,
     placeholder: String,
+    extra_set: Option<RegexSet>,
     extra_regexes: Vec<(String, Regex)>,
 }
 
@@ -98,15 +120,27 @@ impl Sanitizer {
             })?;
             extra_regexes.push((format!("custom_{idx}"), re));
         }
+        let extra_set = if config.extra_patterns.is_empty() {
+            None
+        } else {
+            Some(
+                RegexSet::new(&config.extra_patterns).map_err(|e| AgySyncError::InvalidRegex {
+                    pattern: config.extra_patterns.join("|"),
+                    source: e,
+                })?,
+            )
+        };
 
         Ok(Self {
             enabled: config.enabled,
             placeholder: config.placeholder.clone(),
+            extra_set,
             extra_regexes,
         })
     }
 
     /// Sanitize UTF-8 text content, returning the redacted copy and per-rule counts (never values).
+    /// Clean strings pay only a `RegexSet` scan and avoid double-scanning or `$` capture expansion.
     pub fn sanitize_str(&self, input: &str) -> SanitizeResult {
         if !self.enabled || input.is_empty() {
             return SanitizeResult {
@@ -116,36 +150,57 @@ impl Sanitizer {
         }
 
         let builtins = builtin_compiled();
-        let mut current = input.to_string();
-        let mut redactions = Vec::new();
+        let builtin_matches = builtins.set.matches(input);
+        let extra_matches = self.extra_set.as_ref().map(|s| s.matches(input));
+        let any_extra = extra_matches.as_ref().map(|m| m.matched_any()).unwrap_or(false);
 
-        // Fast pre-filter with RegexSet so clean files pay near-zero overhead.
-        if builtins.set.is_match(&current) {
-            for (name, re) in &builtins.regexes {
-                let count = re.find_iter(&current).count();
+        if !builtin_matches.matched_any() && !any_extra {
+            return SanitizeResult {
+                content: input.to_string(),
+                redactions: Vec::new(),
+            };
+        }
+
+        let mut current: Cow<'_, str> = Cow::Borrowed(input);
+        let mut redactions = Vec::new();
+        let placeholder = self.placeholder.as_str();
+
+        for idx in builtin_matches.into_iter() {
+            let (name, re) = &builtins.regexes[idx];
+            let mut count = 0usize;
+            let replaced = re.replace_all(&current, |_: &Captures| {
+                count += 1;
+                placeholder
+            });
+            if count > 0 {
+                current = Cow::Owned(replaced.into_owned());
+                redactions.push(RedactionHit {
+                    rule_name: (*name).to_string(),
+                    count,
+                });
+            }
+        }
+
+        if let Some(matches) = extra_matches {
+            for idx in matches.into_iter() {
+                let (name, re) = &self.extra_regexes[idx];
+                let mut count = 0usize;
+                let replaced = re.replace_all(&current, |_: &Captures| {
+                    count += 1;
+                    placeholder
+                });
                 if count > 0 {
-                    current = re.replace_all(&current, self.placeholder.as_str()).into_owned();
+                    current = Cow::Owned(replaced.into_owned());
                     redactions.push(RedactionHit {
-                        rule_name: (*name).to_string(),
+                        rule_name: name.clone(),
                         count,
                     });
                 }
             }
         }
 
-        for (name, re) in &self.extra_regexes {
-            let count = re.find_iter(&current).count();
-            if count > 0 {
-                current = re.replace_all(&current, self.placeholder.as_str()).into_owned();
-                redactions.push(RedactionHit {
-                    rule_name: name.clone(),
-                    count,
-                });
-            }
-        }
-
         SanitizeResult {
-            content: current,
+            content: current.into_owned(),
             redactions,
         }
     }

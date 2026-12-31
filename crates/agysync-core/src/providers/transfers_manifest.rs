@@ -76,12 +76,13 @@ pub fn commit_and_push_bundle_records_batch(
     // never race with `transfers.json` updates on the same branch.
     let _vault_lock = SyncLock::acquire_with_timeout(&effective, Duration::from_secs(30))?;
 
+    let branch = config.branch_for(effective.session);
     let git = GitEngine::new(&effective.vault_dir);
     // Fast-path: skip repeated `git config` / `git remote` setup spawns when Vault repo is already ready.
     let needs_init = !git.is_repo()
         || (config.git.remote_url.is_some() && git.get_remote_url().is_none());
     if needs_init {
-        git.ensure_initialized(&config.git.branch, config.git.remote_url.as_deref())?;
+        git.ensure_initialized(branch, config.git.remote_url.as_deref())?;
     }
 
     let mut manifest = load_transfers_manifest(&effective)?;
@@ -115,30 +116,39 @@ pub fn commit_and_push_bundle_records_batch(
 
     // Optimistic single-roundtrip push first (avoids an unnecessary `git fetch` on every upload).
     // Only fall back to `pull_rebase` + re-merge + retry if the remote moved ahead concurrently.
-    match git.push(&config.git.branch, token)? {
+    match git.push(branch, token)? {
         PushOutcome::Pushed => Ok(previous_map),
         PushOutcome::NoRemote if allow_local_only => Ok(previous_map),
         PushOutcome::NoRemote => Err(AgySyncError::Transfer(
             "Vault has no Git remote configured; cannot confirm transfers.json push".to_string(),
         )),
         PushOutcome::OfflineOrFailed(first_reason) => {
-            let _ = git.pull_rebase(
-                &config.git.branch,
+            let _pull = git.pull_rebase(
+                branch,
                 OsKind::current().as_str(),
                 &SystemClock,
                 token,
             );
-            // Re-verify all batch entries survived rebase recovery.
+            // Re-verify all batch entries survived rebase recovery without clobbering newer remote bundles.
             let mut merged = load_transfers_manifest(&effective)?;
             let mut needs_recommit = false;
             for (bundle, prev_slot) in &mut previous_map {
                 let key = BundleRecord::retention_key(&bundle.project_id, &bundle.source_os);
                 if merged.bundles.get(&key) != Some(bundle) {
-                    needs_recommit = true;
-                    if let Some(prev_remote) = merged.bundles.insert(key, bundle.clone()) {
-                        if prev_remote.archive_sha256 != bundle.archive_sha256 {
-                            *prev_slot = Some(prev_remote);
+                    let remote_is_newer = merged
+                        .bundles
+                        .get(&key)
+                        .is_some_and(|remote| remote.created_at > bundle.created_at);
+                    if !remote_is_newer {
+                        needs_recommit = true;
+                        if let Some(prev_remote) = merged.bundles.insert(key, bundle.clone()) {
+                            if prev_remote.archive_sha256 != bundle.archive_sha256 {
+                                *prev_slot = Some(prev_remote);
+                            }
                         }
+                    } else {
+                        // A newer same-OS bundle already landed remotely; do not delete it.
+                        *prev_slot = None;
                     }
                 }
                 if upsert_machine_from_bundle(&mut merged, bundle) {
@@ -150,7 +160,7 @@ pub fn commit_and_push_bundle_records_batch(
                 git.commit_all(&msg)?;
             }
 
-            match git.push(&config.git.branch, token)? {
+            match git.push(branch, token)? {
                 PushOutcome::Pushed => Ok(previous_map),
                 PushOutcome::NoRemote if allow_local_only => Ok(previous_map),
                 PushOutcome::NoRemote => Err(AgySyncError::Transfer(
@@ -198,6 +208,7 @@ fn upsert_machine_from_bundle(manifest: &mut TransfersManifest, bundle: &BundleR
     }
     if bundle.created_at > entry.last_seen_at {
         entry.last_seen_at = bundle.created_at;
+        changed = true;
     }
     changed
 }
@@ -310,7 +321,7 @@ pub fn record_local_machine_presence(
         local_project_ids.len()
     );
     git.commit_all(&msg)?;
-    let _ = git.push(&config.git.branch, token);
+    let _ = git.push(config.branch_for(effective.session), token);
     Ok(true)
 }
 
@@ -340,7 +351,7 @@ pub fn archive_machine_in_manifest(
     if git.is_repo() {
         let msg = format!("machine({trimmed}): archive retired machine");
         git.commit_all(&msg)?;
-        let _ = git.push(&config.git.branch, token);
+        let _ = git.push(config.branch_for(effective.session), token);
     }
     Ok(true)
 }

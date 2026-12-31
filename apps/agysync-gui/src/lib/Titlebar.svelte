@@ -4,15 +4,15 @@
   const appWindow = getCurrentWindow();
 
   function minimizeWindow() {
-    void appWindow.minimize();
+    void appWindow.minimize().catch(() => {});
   }
 
   function toggleMaximizeWindow() {
-    void appWindow.toggleMaximize();
+    void appWindow.toggleMaximize().catch(() => {});
   }
 
   function closeWindow() {
-    void appWindow.close();
+    void appWindow.close().catch(() => {});
   }
 </script>
 

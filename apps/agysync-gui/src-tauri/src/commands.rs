@@ -1,5 +1,6 @@
 use crate::tray::{
-    ensure_in_process_upload_worker, update_tray_health, update_tray_with_tooltip,
+    clear_exit_after_uploads_request, compute_current_tray_health, ensure_in_process_upload_worker,
+    set_pause_menu_label, update_tray_health, update_tray_with_tooltip, SessionQueueEvent,
 };
 use agysync_core::auth::{
     complete_github_setup, provision_github_vault, resolve_active_token_or_recover,
@@ -14,16 +15,24 @@ use agysync_core::bundler::{
 };
 use agysync_core::config::{
     atomic_write_bytes, effective_machine_name, ensure_persisted_machine_id,
-    is_bundle_from_current_machine, load_config, save_config, AppPaths,
+    is_bundle_from_current_machine, load_config, save_config, update_config,
+    validate_safe_relative_path, AppPaths, MAX_MACHINE_NAME_LEN,
 };
-use agysync_core::doctor::run_doctor;
+#[cfg(target_os = "windows")]
+use agysync_core::config::CREATE_NO_WINDOW;
+use agysync_core::doctor::{is_vault_isolated, run_doctor};
 use agysync_core::git_engine::{CommitSummary, GitEngine};
 use agysync_core::hooks::{are_hooks_installed, install_hooks, uninstall_hooks};
+use agysync_core::locking::SyncLock;
 use agysync_core::logging::log_diagnostic;
 use agysync_core::manifest::{load_state, manifest_entry_from_bytes, save_state};
 use agysync_core::models::{
-    BundleProviderKind, BundleRecord, DiscoveredProject, DoctorReport, MachineRecord, OsKind,
-    SyncConfig, SyncReport, SyncState, TrayHealth, UploadJob, UploadQueueFile,
+    AppSessionKind, BundleProviderKind, BundleRecord, DiscoveredProject, DoctorReport,
+    MachineRecord, OsKind, SyncConfig, SyncReport, SyncState, TrayHealth, UploadJob,
+    UploadQueueFile,
+};
+use agysync_core::opencode::{
+    discover_opencode_projects, is_opencode_detected, OpenCodeSyncOrchestrator,
 };
 use agysync_core::projects::{discover_projects, ProjectDiscoveryOptions};
 use agysync_core::providers::{
@@ -43,7 +52,6 @@ use agysync_core::sync_orchestrator::SyncOrchestrator;
 use agysync_core::vault_sync::{Clock, SystemClock};
 use serde::Serialize;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,12 +59,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tempfile::TempDir;
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static ACTIVE_OAUTH_CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
 
@@ -66,6 +68,8 @@ fn oauth_cancel_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
 
 #[derive(Debug, Serialize)]
 pub struct DashboardSnapshot {
+    pub active_session: AppSessionKind,
+    pub opencode_detected: bool,
     pub config: SyncConfig,
     pub state: SyncState,
     pub authenticated: bool,
@@ -97,7 +101,6 @@ pub enum OnboardingAuthStart {
         device_code: String,
         interval: u64,
     },
-    SystemBrowserHelper,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,10 +193,35 @@ fn resolve_cli_binary_path() -> PathBuf {
     PathBuf::from(exe_name)
 }
 
-fn build_dashboard_snapshot_sync() -> Result<DashboardSnapshot, String> {
+fn discover_session_projects(
+    effective: &AppPaths,
+    cfg: &SyncConfig,
+    manifest: &agysync_core::TransfersManifest,
+    opts: &ProjectDiscoveryOptions,
+) -> agysync_core::Result<Vec<DiscoveredProject>> {
+    match effective.session {
+        AppSessionKind::Antigravity => discover_projects(effective, cfg, Some(manifest), opts),
+        AppSessionKind::OpenCode => discover_opencode_projects(effective, cfg, Some(manifest), opts),
+    }
+}
+
+fn emit_queue_update(app: &AppHandle, effective: &AppPaths) {
+    if let Ok(q) = load_upload_queue(effective) {
+        let _ = app.emit(
+            "agysync:queue-update",
+            SessionQueueEvent {
+                session: effective.session,
+                queue: q,
+            },
+        );
+    }
+}
+
+fn build_dashboard_snapshot_sync(session: AppSessionKind) -> Result<DashboardSnapshot, String> {
     let paths = AppPaths::detect().map_err(err_str)?;
     let config = load_config(&paths).map_err(err_str)?;
-    let effective = paths.with_config_overrides(&config);
+    let root_effective = paths.with_config_overrides(&config);
+    let effective = paths.for_session(session).with_config_overrides(&config);
     let mut state = load_state(&effective).map_err(err_str)?;
     if config.paused {
         state.health = TrayHealth::Paused;
@@ -202,9 +230,10 @@ fn build_dashboard_snapshot_sync() -> Result<DashboardSnapshot, String> {
     let store = KeyringSecretStore::default();
     let authenticated =
         resolve_active_token_or_recover(&store, config.auth.github_username.is_some()).is_some();
-    let hooks_installed = are_hooks_installed(&effective).unwrap_or(false);
-    let skill_installed = is_skill_installed(&effective);
-    let antigravity_detected = effective.antigravity_dir.is_dir();
+    let hooks_installed = are_hooks_installed(&root_effective).unwrap_or(false);
+    let skill_installed = is_skill_installed(&root_effective);
+    let antigravity_detected = root_effective.antigravity_dir.is_dir();
+    let opencode_detected = is_opencode_detected(&root_effective);
     let has_baked_client_id = resolve_github_client_id(&config.auth).is_ok();
     let _ = recover_orphaned_jobs(&effective);
     let upload_queue = load_upload_queue(&effective).unwrap_or_default();
@@ -217,7 +246,7 @@ fn build_dashboard_snapshot_sync() -> Result<DashboardSnapshot, String> {
     let suggested_projects_dir = config
         .default_projects_dir
         .clone()
-        .unwrap_or_else(|| effective.suggested_projects_dir())
+        .unwrap_or_else(|| root_effective.suggested_projects_dir())
         .to_string_lossy()
         .to_string();
     let suggested_machine_name = effective_machine_name(&config);
@@ -235,6 +264,8 @@ fn build_dashboard_snapshot_sync() -> Result<DashboardSnapshot, String> {
         });
 
     Ok(DashboardSnapshot {
+        active_session: session,
+        opencode_detected,
         config,
         state,
         authenticated,
@@ -245,7 +276,7 @@ fn build_dashboard_snapshot_sync() -> Result<DashboardSnapshot, String> {
         onboarding_needed,
         suggested_projects_dir,
         suggested_machine_name,
-        gemini_dir: effective.gemini_dir.to_string_lossy().to_string(),
+        gemini_dir: root_effective.gemini_dir.to_string_lossy().to_string(),
         vault_dir: effective.vault_dir.to_string_lossy().to_string(),
         has_baked_client_id,
         recent_commits: Vec::new(),
@@ -256,8 +287,11 @@ fn build_dashboard_snapshot_sync() -> Result<DashboardSnapshot, String> {
 }
 
 #[tauri::command]
-pub async fn get_dashboard_snapshot() -> Result<DashboardSnapshot, String> {
-    run_blocking(build_dashboard_snapshot_sync).await
+pub async fn get_dashboard_snapshot(
+    session: Option<AppSessionKind>,
+) -> Result<DashboardSnapshot, String> {
+    let sess = session.unwrap_or_default();
+    run_blocking(move || build_dashboard_snapshot_sync(sess)).await
 }
 
 #[tauri::command]
@@ -274,7 +308,11 @@ pub async fn save_sync_config(app: AppHandle, config: SyncConfig) -> Result<Sync
 }
 
 #[tauri::command]
-pub async fn trigger_sync_now(app: AppHandle) -> Result<SyncReport, String> {
+pub async fn trigger_sync_now(
+    app: AppHandle,
+    session: Option<AppSessionKind>,
+) -> Result<SyncReport, String> {
+    let sess = session.unwrap_or_default();
     update_tray_health(&app, TrayHealth::Syncing);
     run_blocking(move || {
         let result = (|| -> agysync_core::Result<SyncReport> {
@@ -284,22 +322,34 @@ pub async fn trigger_sync_now(app: AppHandle) -> Result<SyncReport, String> {
             let store = KeyringSecretStore::default();
             let token =
                 resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
-            let report = SyncOrchestrator::sync_now(
-                &paths,
-                &cfg,
-                OsKind::current(),
-                token.as_deref(),
-                Duration::from_secs(10),
-                &SystemClock,
-            )?;
+            let report = match sess {
+                AppSessionKind::Antigravity => SyncOrchestrator::sync_now(
+                    &paths,
+                    &cfg,
+                    OsKind::current(),
+                    token.as_deref(),
+                    Duration::from_secs(10),
+                    &SystemClock,
+                )?,
+                AppSessionKind::OpenCode => OpenCodeSyncOrchestrator::sync_now(
+                    &paths,
+                    &cfg,
+                    OsKind::current(),
+                    token.as_deref(),
+                    Duration::from_secs(10),
+                    &SystemClock,
+                    "gui-sync",
+                )?,
+            };
             if !cfg.paused && token.is_some() {
-                let effective = paths.with_config_overrides(&cfg);
+                let effective = paths.for_session(sess).with_config_overrides(&cfg);
                 let manifest = load_transfers_manifest(&effective).unwrap_or_default();
                 let opts = ProjectDiscoveryOptions {
                     current_os: Some(OsKind::current().as_str().to_string()),
                     extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
                 };
-                if let Ok(projects) = discover_projects(&effective, &cfg, Some(&manifest), &opts) {
+                if let Ok(projects) = discover_session_projects(&effective, &cfg, &manifest, &opts)
+                {
                     let local_ids: std::collections::BTreeSet<String> =
                         projects.into_iter().map(|p| p.project_id).collect();
                     let _ = record_local_machine_presence(
@@ -339,82 +389,96 @@ pub async fn trigger_sync_now(app: AppHandle) -> Result<SyncReport, String> {
 pub async fn toggle_pause(app: AppHandle) -> Result<bool, String> {
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
-        let mut cfg = load_config(&paths).map_err(err_str)?;
-        cfg.paused = !cfg.paused;
-        save_config(&paths, &cfg).map_err(err_str)?;
-        update_tray_health(
-            &app,
-            if cfg.paused {
-                TrayHealth::Paused
-            } else {
-                TrayHealth::Synced
-            },
-        );
+        let cfg = update_config(&paths, |c| c.paused = !c.paused).map_err(err_str)?;
+        set_pause_menu_label(cfg.paused);
+        let health = compute_current_tray_health(&paths, &cfg);
+        update_tray_health(&app, health);
         Ok(cfg.paused)
     })
     .await
 }
 
 #[tauri::command]
-pub fn install_agysync_hooks() -> Result<String, String> {
-    let paths = AppPaths::detect().map_err(err_str)?;
-    let cfg = load_config(&paths).map_err(err_str)?;
-    let effective = paths.with_config_overrides(&cfg);
-    let cli_bin = resolve_cli_binary_path();
-    install_hooks(&effective, &cli_bin).map_err(err_str)?;
-    let _ = install_skill(&effective, &cli_bin);
-    Ok(effective.hooks_file().to_string_lossy().to_string())
+pub async fn install_agysync_hooks() -> Result<String, String> {
+    run_blocking(|| {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let cfg = load_config(&paths).map_err(err_str)?;
+        let effective = paths.with_config_overrides(&cfg);
+        let cli_bin = resolve_cli_binary_path();
+        install_hooks(&effective, &cli_bin).map_err(err_str)?;
+        let _ = install_skill(&effective, &cli_bin);
+        Ok(effective.hooks_file().to_string_lossy().to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn uninstall_agysync_hooks() -> Result<bool, String> {
-    let paths = AppPaths::detect().map_err(err_str)?;
-    let cfg = load_config(&paths).map_err(err_str)?;
-    let effective = paths.with_config_overrides(&cfg);
-    uninstall_hooks(&effective).map_err(err_str)
+pub async fn uninstall_agysync_hooks() -> Result<bool, String> {
+    run_blocking(|| {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let cfg = load_config(&paths).map_err(err_str)?;
+        let effective = paths.with_config_overrides(&cfg);
+        uninstall_hooks(&effective).map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn install_agysync_skill() -> Result<String, String> {
-    let paths = AppPaths::detect().map_err(err_str)?;
-    let cfg = load_config(&paths).map_err(err_str)?;
-    let effective = paths.with_config_overrides(&cfg);
-    let cli_bin = resolve_cli_binary_path();
-    install_skill(&effective, &cli_bin).map_err(err_str)?;
-    Ok(effective.skill_file().to_string_lossy().to_string())
+pub async fn install_agysync_skill() -> Result<String, String> {
+    run_blocking(|| {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let cfg = load_config(&paths).map_err(err_str)?;
+        let effective = paths.with_config_overrides(&cfg);
+        let cli_bin = resolve_cli_binary_path();
+        install_skill(&effective, &cli_bin).map_err(err_str)?;
+        Ok(effective.skill_file().to_string_lossy().to_string())
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn uninstall_agysync_skill() -> Result<bool, String> {
-    let paths = AppPaths::detect().map_err(err_str)?;
-    let cfg = load_config(&paths).map_err(err_str)?;
-    let effective = paths.with_config_overrides(&cfg);
-    uninstall_skill(&effective).map_err(err_str)
+pub async fn uninstall_agysync_skill() -> Result<bool, String> {
+    run_blocking(|| {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let cfg = load_config(&paths).map_err(err_str)?;
+        let effective = paths.with_config_overrides(&cfg);
+        uninstall_skill(&effective).map_err(err_str)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn run_environment_doctor() -> Result<DoctorReport, String> {
-    let paths = AppPaths::detect().map_err(err_str)?;
-    Ok(run_doctor(&paths))
+pub async fn run_environment_doctor() -> Result<DoctorReport, String> {
+    run_blocking(|| {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        Ok(run_doctor(&paths))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn start_github_device_login(
+pub async fn start_github_device_login(
     client_id_override: Option<String>,
 ) -> Result<DeviceCodeResponse, String> {
-    let paths = AppPaths::detect().map_err(err_str)?;
-    let mut cfg = load_config(&paths).map_err(err_str)?;
-    if let Some(cid) = client_id_override {
-        let trimmed = cid.trim().to_string();
-        if !trimmed.is_empty() {
-            cfg.auth.github_client_id = Some(trimmed);
-            save_config(&paths, &cfg).map_err(err_str)?;
-        }
-    }
-    let client_id = resolve_github_client_id(&cfg.auth)
-        .unwrap_or_else(|_| FALLBACK_PUBLIC_GITHUB_CLIENT_ID.to_string());
-    let client = GitHubAuthClient::new().map_err(err_str)?;
-    client.start_device_flow(&client_id).map_err(err_str)
+    run_blocking(move || {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let cfg = if let Some(cid) = client_id_override {
+            let trimmed = cid.trim().to_string();
+            if !trimmed.is_empty() {
+                update_config(&paths, |c| c.auth.github_client_id = Some(trimmed))
+                    .map_err(err_str)?
+            } else {
+                load_config(&paths).map_err(err_str)?
+            }
+        } else {
+            load_config(&paths).map_err(err_str)?
+        };
+        let client_id = resolve_github_client_id(&cfg.auth)
+            .unwrap_or_else(|_| FALLBACK_PUBLIC_GITHUB_CLIENT_ID.to_string());
+        let client = GitHubAuthClient::new().map_err(err_str)?;
+        client.start_device_flow(&client_id).map_err(err_str)
+    })
+    .await
 }
 
 #[derive(Debug, Serialize)]
@@ -425,56 +489,58 @@ pub struct DevicePollStatus {
 }
 
 #[tauri::command]
-pub fn poll_github_device_login(
+pub async fn poll_github_device_login(
     app: AppHandle,
     device_code: String,
 ) -> Result<DevicePollStatus, String> {
-    let paths = AppPaths::detect().map_err(err_str)?;
-    let mut cfg = load_config(&paths).map_err(err_str)?;
-    let client_id = resolve_github_client_id(&cfg.auth)
-        .unwrap_or_else(|_| FALLBACK_PUBLIC_GITHUB_CLIENT_ID.to_string());
-    let client = GitHubAuthClient::new().map_err(err_str)?;
+    run_blocking(move || {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let mut cfg = load_config(&paths).map_err(err_str)?;
+        let client_id = resolve_github_client_id(&cfg.auth)
+            .unwrap_or_else(|_| FALLBACK_PUBLIC_GITHUB_CLIENT_ID.to_string());
+        let client = GitHubAuthClient::new().map_err(err_str)?;
 
-    match client
-        .poll_device_token_once(&client_id, &device_code)
-        .map_err(err_str)?
-    {
-        DevicePollResult::Authorized { access_token, .. } => {
-            let store = KeyringSecretStore::default();
-            let repo = complete_github_setup(&paths, &mut cfg, &client, &store, &access_token)
-                .map_err(err_str)?;
-            update_tray_health(&app, TrayHealth::Synced);
-            Ok(DevicePollStatus {
-                status: "authorized".to_string(),
-                repo: Some(repo),
+        match client
+            .poll_device_token_once(&client_id, &device_code)
+            .map_err(err_str)?
+        {
+            DevicePollResult::Authorized { access_token, .. } => {
+                let store = KeyringSecretStore::default();
+                let repo = complete_github_setup(&paths, &mut cfg, &client, &store, &access_token)
+                    .map_err(err_str)?;
+                update_tray_health(&app, compute_current_tray_health(&paths, &cfg));
+                Ok(DevicePollStatus {
+                    status: "authorized".to_string(),
+                    repo: Some(repo),
+                    interval_secs: None,
+                })
+            }
+            DevicePollResult::AuthorizationPending => Ok(DevicePollStatus {
+                status: "pending".to_string(),
+                repo: None,
                 interval_secs: None,
-            })
+            }),
+            DevicePollResult::SlowDown { interval_secs } => Ok(DevicePollStatus {
+                status: "slow_down".to_string(),
+                repo: None,
+                interval_secs: Some(interval_secs),
+            }),
+            DevicePollResult::Expired => Ok(DevicePollStatus {
+                status: "expired".to_string(),
+                repo: None,
+                interval_secs: None,
+            }),
+            DevicePollResult::AccessDenied => Ok(DevicePollStatus {
+                status: "access_denied".to_string(),
+                repo: None,
+                interval_secs: None,
+            }),
         }
-        DevicePollResult::AuthorizationPending => Ok(DevicePollStatus {
-            status: "pending".to_string(),
-            repo: None,
-            interval_secs: None,
-        }),
-        DevicePollResult::SlowDown { interval_secs } => Ok(DevicePollStatus {
-            status: "slow_down".to_string(),
-            repo: None,
-            interval_secs: Some(interval_secs),
-        }),
-        DevicePollResult::Expired => Ok(DevicePollStatus {
-            status: "expired".to_string(),
-            repo: None,
-            interval_secs: None,
-        }),
-        DevicePollResult::AccessDenied => Ok(DevicePollStatus {
-            status: "access_denied".to_string(),
-            repo: None,
-            interval_secs: None,
-        }),
-    }
+    })
+    .await
 }
 
-#[tauri::command]
-pub fn connect_with_pat(app: AppHandle, token: String) -> Result<EnsureRepoResult, String> {
+fn connect_with_pat_sync(app: &AppHandle, token: &str) -> Result<EnsureRepoResult, String> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return Err("El token no puede estar vacío".to_string());
@@ -485,72 +551,137 @@ pub fn connect_with_pat(app: AppHandle, token: String) -> Result<EnsureRepoResul
     let store = KeyringSecretStore::default();
     let repo =
         complete_github_setup(&paths, &mut cfg, &client, &store, trimmed).map_err(err_str)?;
-    update_tray_health(&app, TrayHealth::Synced);
+    update_tray_health(app, compute_current_tray_health(&paths, &cfg));
     Ok(repo)
 }
 
 #[tauri::command]
-pub fn connect_with_gh_cli(app: AppHandle) -> Result<EnsureRepoResult, String> {
-    let out = Command::new("gh")
-        .args(["auth", "token"])
-        .output()
-        .map_err(|e| format!("No se pudo ejecutar `gh auth token`: {e}"))?;
-    if !out.status.success() {
-        return Err(
-            "GitHub CLI (`gh`) no tiene sesión activa. Ejecuta `gh auth login` primero."
-                .to_string(),
-        );
-    }
-    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    connect_with_pat(app, token)
+pub async fn connect_with_pat(app: AppHandle, token: String) -> Result<EnsureRepoResult, String> {
+    run_blocking(move || connect_with_pat_sync(&app, &token)).await
 }
 
 #[tauri::command]
-pub async fn disconnect_github() -> Result<(), String> {
-    run_blocking(|| {
-        let store = KeyringSecretStore::default();
-        store.delete_token().map_err(err_str)?;
-        let paths = AppPaths::detect().map_err(err_str)?;
-        let mut cfg = load_config(&paths).map_err(err_str)?;
-        cfg.auth.github_username = None;
-        cfg.auth.github_avatar_url = None;
-        save_config(&paths, &cfg).map_err(err_str)?;
-        Ok(())
+pub async fn connect_with_gh_cli(app: AppHandle) -> Result<EnsureRepoResult, String> {
+    run_blocking(move || {
+        let mut cmd = Command::new("gh");
+        cmd.args(["auth", "token"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("No se pudo ejecutar `gh auth token`: {e}"))?;
+        if !out.status.success() {
+            return Err(
+                "GitHub CLI (`gh`) no tiene sesión activa. Ejecuta `gh auth login` primero."
+                    .to_string(),
+            );
+        }
+        let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        connect_with_pat_sync(&app, &token)
     })
     .await
 }
 
 #[tauri::command]
-pub fn resolve_conflict_item(
-    app: AppHandle,
-    relative_path: String,
-    conflict_copy_path: String,
-    strategy: String,
-) -> Result<(), String> {
-    let paths = AppPaths::detect().map_err(err_str)?;
-    let cfg = load_config(&paths).map_err(err_str)?;
-    let effective = paths.with_config_overrides(&cfg);
-    let mut state = load_state(&effective).map_err(err_str)?;
-
-    let vault_main = effective.vault_dir.join(&relative_path);
-    let vault_conflict = effective.vault_dir.join(&conflict_copy_path);
-
-    let live_resolve = |rel: &str| -> PathBuf {
-        if let Some(rest) = rel.strip_prefix("config/") {
-            effective.gemini_config_dir.join(rest)
-        } else {
-            effective.antigravity_dir.join(rel)
+pub async fn disconnect_github() -> Result<(), String> {
+    run_blocking(|| {
+        if let Ok(mut guard) = oauth_cancel_slot().lock() {
+            if let Some(active) = guard.take() {
+                active.store(true, Ordering::SeqCst);
+            }
         }
+        let store = KeyringSecretStore::default();
+        store.delete_token().map_err(err_str)?;
+        let paths = AppPaths::detect().map_err(err_str)?;
+        update_config(&paths, |cfg| {
+            cfg.auth.github_username = None;
+            cfg.auth.github_avatar_url = None;
+        })
+        .map_err(err_str)?;
+        Ok(())
+    })
+    .await
+}
+
+fn resolve_checked_conflict_paths(
+    effective: &AppPaths,
+    raw_rel: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let safe_rel = validate_safe_relative_path(raw_rel).map_err(|e| {
+        format!("Ruta de conflicto rechazada por seguridad: {e}")
+    })?;
+    let vault_path = effective.vault_dir.join(&safe_rel);
+
+    let live_path = if effective.session == AppSessionKind::OpenCode {
+        if let Some(rest) = raw_rel.strip_prefix("config/") {
+            let safe_sub = validate_safe_relative_path(rest).map_err(err_str)?;
+            effective.opencode_config_dir.join(safe_sub)
+        } else if let Some(rest) = raw_rel.strip_prefix("storage/session_diff/") {
+            let safe_sub = validate_safe_relative_path(rest).map_err(err_str)?;
+            effective
+                .opencode_data_dir
+                .join("storage")
+                .join("session_diff")
+                .join(safe_sub)
+        } else {
+            return Err(format!("Prefijo de ruta no permitido: {raw_rel}"));
+        }
+    } else if let Some(rest) = raw_rel.strip_prefix("config/") {
+        let safe_sub = validate_safe_relative_path(rest).map_err(err_str)?;
+        effective.gemini_config_dir.join(safe_sub)
+    } else if raw_rel.starts_with("knowledge/")
+        || raw_rel.starts_with("brain/")
+        || raw_rel.starts_with("annotations/")
+        || raw_rel.starts_with("chapter_titles/")
+    {
+        effective.antigravity_dir.join(&safe_rel)
+    } else {
+        return Err(format!("Prefijo de ruta no permitido: {raw_rel}"));
     };
 
-    let live_main = live_resolve(&relative_path);
-    let live_conflict = live_resolve(&conflict_copy_path);
+    for p in [&vault_path, &live_path] {
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("Por seguridad se rechazó un enlace simbólico: {}", p.display()));
+            }
+        }
+    }
 
-    match strategy.as_str() {
+    Ok((vault_path, live_path))
+}
+
+fn apply_single_conflict_resolution(
+    effective: &AppPaths,
+    state: &mut SyncState,
+    relative_path: &str,
+    conflict_copy_path: &str,
+    strategy: &str,
+) -> Result<(), String> {
+    // Only allow resolving conflicts actually recorded as unresolved in `state.conflicts`.
+    let exists_unresolved = state.conflicts.iter().any(|c| {
+        !c.resolved
+            && c.relative_path == relative_path
+            && c.conflict_copy_path == conflict_copy_path
+    });
+    if !exists_unresolved {
+        return Err("El conflicto solicitado no existe o ya fue resuelto.".to_string());
+    }
+
+    let (vault_main, live_main) = resolve_checked_conflict_paths(effective, relative_path)?;
+    let (vault_conflict, live_conflict) =
+        resolve_checked_conflict_paths(effective, conflict_copy_path)?;
+
+    match strategy {
         "keep_main" => {
             let _ = fs::remove_file(&vault_conflict);
             let _ = fs::remove_file(&live_conflict);
-            state.manifest.remove(&conflict_copy_path);
+            state.manifest.remove(conflict_copy_path);
         }
         "use_conflict" => {
             let bytes = if vault_conflict.exists() {
@@ -565,9 +696,9 @@ pub fn resolve_conflict_item(
             }
             let _ = fs::remove_file(&vault_conflict);
             let _ = fs::remove_file(&live_conflict);
-            state.manifest.remove(&conflict_copy_path);
+            state.manifest.remove(conflict_copy_path);
             state.manifest.insert(
-                relative_path.clone(),
+                relative_path.to_string(),
                 manifest_entry_from_bytes(&bytes, SystemClock.now().timestamp()),
             );
         }
@@ -583,6 +714,10 @@ pub fn resolve_conflict_item(
         }
     }
 
+    Ok(())
+}
+
+fn finalize_conflict_state(app: &AppHandle, effective: &AppPaths, state: &mut SyncState) -> Result<(), String> {
     let unresolved = state.conflicts.iter().any(|c| !c.resolved);
     state.health = if unresolved {
         TrayHealth::ConflictOrError
@@ -591,22 +726,84 @@ pub fn resolve_conflict_item(
     } else {
         TrayHealth::Synced
     };
-    save_state(&effective, &state).map_err(err_str)?;
-    update_tray_health(&app, state.health);
+    save_state(effective, state).map_err(err_str)?;
+    update_tray_health(app, state.health);
     Ok(())
+}
+
+#[tauri::command]
+pub async fn resolve_conflict_item(
+    app: AppHandle,
+    session: Option<AppSessionKind>,
+    relative_path: String,
+    conflict_copy_path: String,
+    strategy: String,
+) -> Result<(), String> {
+    let sess = session.unwrap_or_default();
+    run_blocking(move || {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let cfg = load_config(&paths).map_err(err_str)?;
+        let effective = paths.for_session(sess).with_config_overrides(&cfg);
+        let _vault_lock = SyncLock::acquire_with_timeout(&effective, Duration::from_secs(15))
+            .map_err(err_str)?;
+        let mut state = load_state(&effective).map_err(err_str)?;
+
+        apply_single_conflict_resolution(
+            &effective,
+            &mut state,
+            &relative_path,
+            &conflict_copy_path,
+            strategy.as_str(),
+        )?;
+        finalize_conflict_state(&app, &effective, &mut state)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn resolve_all_conflicts(
+    app: AppHandle,
+    session: Option<AppSessionKind>,
+    strategy: String,
+) -> Result<usize, String> {
+    let sess = session.unwrap_or_default();
+    run_blocking(move || {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let cfg = load_config(&paths).map_err(err_str)?;
+        let effective = paths.for_session(sess).with_config_overrides(&cfg);
+        let _vault_lock = SyncLock::acquire_with_timeout(&effective, Duration::from_secs(15))
+            .map_err(err_str)?;
+        let mut state = load_state(&effective).map_err(err_str)?;
+
+        let pending: Vec<(String, String)> = state
+            .conflicts
+            .iter()
+            .filter(|c| !c.resolved)
+            .map(|c| (c.relative_path.clone(), c.conflict_copy_path.clone()))
+            .collect();
+        let count = pending.len();
+
+        for (rel, copy) in pending {
+            apply_single_conflict_resolution(&effective, &mut state, &rel, &copy, strategy.as_str())?;
+        }
+
+        finalize_conflict_state(&app, &effective, &mut state)?;
+        Ok(count)
+    })
+    .await
 }
 
 // ============================================================================
 // Phase 5: Project Transfer, Hybrid Storage, Detached Queue & Safe Restoration
 // ============================================================================
 
-fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
+fn build_projects_overview_sync(session: AppSessionKind) -> Result<ProjectsOverview, String> {
     let paths = AppPaths::detect().map_err(err_str)?;
     let mut cfg = load_config(&paths).map_err(err_str)?;
     let current_machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
     let current_machine_name = effective_machine_name(&cfg);
     let os_hostname = agysync_core::config::current_machine_name();
-    let effective = paths.with_config_overrides(&cfg);
+    let effective = paths.for_session(session).with_config_overrides(&cfg);
     let current_os = OsKind::current();
 
     let manifest = load_transfers_manifest(&effective).unwrap_or_default();
@@ -614,8 +811,7 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
         current_os: Some(current_os.as_str().to_string()),
         extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
     };
-    let projects =
-        discover_projects(&effective, &cfg, Some(&manifest), &opts).unwrap_or_default();
+    let projects = discover_session_projects(&effective, &cfg, &manifest, &opts).unwrap_or_default();
 
     // Build unified machines catalog from `transfers.json.machines`, bundles, and this computer,
     // excluding archived machines and folding any migrated previous random IDs into this desktop's
@@ -753,37 +949,54 @@ fn build_projects_overview_sync() -> Result<ProjectsOverview, String> {
 }
 
 #[tauri::command]
-pub async fn get_projects_overview() -> Result<ProjectsOverview, String> {
-    run_blocking(build_projects_overview_sync).await
+pub async fn get_projects_overview(
+    session: Option<AppSessionKind>,
+) -> Result<ProjectsOverview, String> {
+    let sess = session.unwrap_or_default();
+    run_blocking(move || build_projects_overview_sync(sess)).await
 }
 
 #[tauri::command]
-pub async fn refresh_remote_transfers() -> Result<ProjectsOverview, String> {
-    run_blocking(|| {
+pub async fn refresh_remote_transfers(
+    session: Option<AppSessionKind>,
+) -> Result<ProjectsOverview, String> {
+    let sess = session.unwrap_or_default();
+    run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let mut cfg = load_config(&paths).map_err(err_str)?;
         let machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(sess).with_config_overrides(&cfg);
+        let branch = cfg.branch_for(sess);
 
         let store = KeyringSecretStore::default();
         let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
 
         if let Some(remote_url) = cfg.git.remote_url.as_deref() {
-            let git = GitEngine::new(&effective.vault_dir);
-            if git
-                .ensure_initialized(&cfg.git.branch, Some(remote_url))
-                .is_ok()
+            if let Ok(_vault_lock) =
+                SyncLock::acquire_with_timeout(&effective, Duration::from_secs(10))
             {
-                let _ = git.pull_rebase(
-                    &cfg.git.branch,
-                    OsKind::current().as_str(),
-                    &SystemClock,
-                    token.as_deref(),
-                );
+                let git = GitEngine::new(&effective.vault_dir);
+                if git.ensure_initialized(branch, Some(remote_url)).is_ok() {
+                    if let Ok(agysync_core::git_engine::PullOutcome::OfflineOrFailed(reason)) =
+                        git.pull_rebase(
+                            branch,
+                            OsKind::current().as_str(),
+                            &SystemClock,
+                            token.as_deref(),
+                        )
+                    {
+                        log_diagnostic(
+                            "WARN",
+                            &format!("refresh_remote_transfers pull failed: {reason}"),
+                        );
+                    }
+                }
+            } else {
+                log_diagnostic("WARN", "refresh_remote_transfers skipped pull: Vault lock busy");
             }
         }
 
-        let overview = build_projects_overview_sync()?;
+        let overview = build_projects_overview_sync(sess)?;
         if !cfg.paused && token.is_some() {
             let local_ids: std::collections::BTreeSet<String> =
                 overview.projects.iter().map(|p| p.project_id.clone()).collect();
@@ -804,14 +1017,16 @@ pub async fn refresh_remote_transfers() -> Result<ProjectsOverview, String> {
 #[tauri::command]
 pub async fn enqueue_project_upload(
     app: AppHandle,
+    session: Option<AppSessionKind>,
     project_id: String,
     preferred_provider: Option<BundleProviderKind>,
     gofile_consent_granted: bool,
 ) -> Result<UploadJob, String> {
+    let sess = session.unwrap_or_default();
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let cfg = load_config(&paths).map_err(err_str)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(sess).with_config_overrides(&cfg);
         let current_os = OsKind::current();
         let manifest = load_transfers_manifest(&effective).unwrap_or_default();
         let opts = ProjectDiscoveryOptions {
@@ -819,7 +1034,7 @@ pub async fn enqueue_project_upload(
             extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
         };
         let projects =
-            discover_projects(&effective, &cfg, Some(&manifest), &opts).map_err(err_str)?;
+            discover_session_projects(&effective, &cfg, &manifest, &opts).map_err(err_str)?;
 
         let project = projects
             .into_iter()
@@ -834,10 +1049,9 @@ pub async fn enqueue_project_upload(
         )
         .map_err(err_str)?;
 
-        if let Ok(q) = load_upload_queue(&effective) {
-            let _ = app.emit("agysync:queue-update", &q);
-        }
-        ensure_in_process_upload_worker(&app);
+        clear_exit_after_uploads_request();
+        emit_queue_update(&app, &effective);
+        ensure_in_process_upload_worker(&app, sess);
         update_tray_with_tooltip(
             &app,
             TrayHealth::Syncing,
@@ -851,12 +1065,14 @@ pub async fn enqueue_project_upload(
 #[tauri::command]
 pub async fn enqueue_all_projects_upload(
     app: AppHandle,
+    session: Option<AppSessionKind>,
     only_modified: bool,
 ) -> Result<Vec<UploadJob>, String> {
+    let sess = session.unwrap_or_default();
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let cfg = load_config(&paths).map_err(err_str)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(sess).with_config_overrides(&cfg);
         let current_os = OsKind::current();
         let manifest = load_transfers_manifest(&effective).unwrap_or_default();
         let opts = ProjectDiscoveryOptions {
@@ -864,7 +1080,7 @@ pub async fn enqueue_all_projects_upload(
             extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
         };
         let projects =
-            discover_projects(&effective, &cfg, Some(&manifest), &opts).map_err(err_str)?;
+            discover_session_projects(&effective, &cfg, &manifest, &opts).map_err(err_str)?;
 
         let targets: Vec<DiscoveredProject> = if only_modified {
             projects
@@ -885,10 +1101,9 @@ pub async fn enqueue_all_projects_upload(
             jobs.push(job);
         }
 
-        if let Ok(q) = load_upload_queue(&effective) {
-            let _ = app.emit("agysync:queue-update", &q);
-        }
-        ensure_in_process_upload_worker(&app);
+        clear_exit_after_uploads_request();
+        emit_queue_update(&app, &effective);
+        ensure_in_process_upload_worker(&app, sess);
         update_tray_with_tooltip(
             &app,
             TrayHealth::Syncing,
@@ -900,53 +1115,64 @@ pub async fn enqueue_all_projects_upload(
 }
 
 #[tauri::command]
-pub fn get_upload_queue_status() -> Result<UploadQueueFile, String> {
+pub fn get_upload_queue_status(
+    session: Option<AppSessionKind>,
+) -> Result<UploadQueueFile, String> {
+    let sess = session.unwrap_or_default();
     let paths = AppPaths::detect().map_err(err_str)?;
     let cfg = load_config(&paths).map_err(err_str)?;
-    let effective = paths.with_config_overrides(&cfg);
+    let effective = paths.for_session(sess).with_config_overrides(&cfg);
     load_upload_queue(&effective).map_err(err_str)
 }
 
 #[tauri::command]
-pub async fn cancel_upload_job_cmd(app: AppHandle, job_id: String) -> Result<bool, String> {
+pub async fn cancel_upload_job_cmd(
+    app: AppHandle,
+    session: Option<AppSessionKind>,
+    job_id: String,
+) -> Result<bool, String> {
+    let sess = session.unwrap_or_default();
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let cfg = load_config(&paths).map_err(err_str)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(sess).with_config_overrides(&cfg);
         let cancelled = cancel_upload_job(&effective, &job_id).map_err(err_str)?;
-        if let Ok(q) = load_upload_queue(&effective) {
-            let _ = app.emit("agysync:queue-update", &q);
-        }
+        emit_queue_update(&app, &effective);
         Ok(cancelled)
     })
     .await
 }
 
 #[tauri::command]
-pub async fn cancel_all_upload_jobs_cmd(app: AppHandle) -> Result<usize, String> {
+pub async fn cancel_all_upload_jobs_cmd(
+    app: AppHandle,
+    session: Option<AppSessionKind>,
+) -> Result<usize, String> {
+    let sess = session.unwrap_or_default();
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let cfg = load_config(&paths).map_err(err_str)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(sess).with_config_overrides(&cfg);
         let count = cancel_all_active_uploads(&effective).map_err(err_str)?;
-        if let Ok(q) = load_upload_queue(&effective) {
-            let _ = app.emit("agysync:queue-update", &q);
-        }
+        emit_queue_update(&app, &effective);
         Ok(count)
     })
     .await
 }
 
 #[tauri::command]
-pub async fn dismiss_upload_job_cmd(app: AppHandle, job_id: String) -> Result<bool, String> {
+pub async fn dismiss_upload_job_cmd(
+    app: AppHandle,
+    session: Option<AppSessionKind>,
+    job_id: String,
+) -> Result<bool, String> {
+    let sess = session.unwrap_or_default();
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let cfg = load_config(&paths).map_err(err_str)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(sess).with_config_overrides(&cfg);
         let dismissed = dismiss_upload_job(&effective, &job_id).map_err(err_str)?;
-        if let Ok(q) = load_upload_queue(&effective) {
-            let _ = app.emit("agysync:queue-update", &q);
-        }
+        emit_queue_update(&app, &effective);
         Ok(dismissed)
     })
     .await
@@ -977,13 +1203,15 @@ pub async fn set_default_projects_dir(dir: String) -> Result<String, String> {
 #[tauri::command]
 pub async fn retry_upload_job_cmd(
     app: AppHandle,
+    session: Option<AppSessionKind>,
     job_id: String,
     gofile_consent_granted: bool,
 ) -> Result<bool, String> {
+    let sess = session.unwrap_or_default();
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let cfg = load_config(&paths).map_err(err_str)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(sess).with_config_overrides(&cfg);
 
         let updated = if gofile_consent_granted {
             grant_gofile_consent_and_retry(&effective, &job_id).map_err(err_str)?
@@ -992,10 +1220,8 @@ pub async fn retry_upload_job_cmd(
         };
 
         if updated {
-            if let Ok(q) = load_upload_queue(&effective) {
-                let _ = app.emit("agysync:queue-update", &q);
-            }
-            ensure_in_process_upload_worker(&app);
+            emit_queue_update(&app, &effective);
+            ensure_in_process_upload_worker(&app, sess);
             update_tray_with_tooltip(&app, TrayHealth::Syncing, "agysync — Reintentando subida...");
         }
         Ok(updated)
@@ -1006,16 +1232,19 @@ pub async fn retry_upload_job_cmd(
 #[tauri::command]
 pub async fn download_and_restore_bundle(
     app: AppHandle,
+    session: Option<AppSessionKind>,
     project_id: String,
     source_os: OsKind,
     dest_dir: String,
     force_overwrite: bool,
     create_backup: bool,
 ) -> Result<RestoreBundleResponse, String> {
+    let sess = session.unwrap_or_default();
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let mut cfg = load_config(&paths).map_err(err_str)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let sess_paths = paths.for_session(sess);
+        let effective = sess_paths.with_config_overrides(&cfg);
         let manifest = load_transfers_manifest(&effective).map_err(err_str)?;
 
         let key = BundleRecord::retention_key(&project_id, source_os.as_str());
@@ -1097,7 +1326,7 @@ pub async fn download_and_restore_bundle(
         };
 
         let outcome = extract_and_link_project(
-            &paths,
+            &sess_paths,
             &mut cfg,
             &bundle,
             parts,
@@ -1115,14 +1344,14 @@ pub async fn download_and_restore_bundle(
 
         if matches!(outcome, ExtractOutcome::Extracted { .. }) && !cfg.paused && token.is_some() {
             let machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
-            let effective_after = paths.with_config_overrides(&cfg);
+            let effective_after = paths.for_session(sess).with_config_overrides(&cfg);
             let manifest_after = load_transfers_manifest(&effective_after).unwrap_or_default();
             let opts = ProjectDiscoveryOptions {
                 current_os: Some(OsKind::current().as_str().to_string()),
                 extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
             };
             if let Ok(projects) =
-                discover_projects(&effective_after, &cfg, Some(&manifest_after), &opts)
+                discover_session_projects(&effective_after, &cfg, &manifest_after, &opts)
             {
                 let local_ids: std::collections::BTreeSet<String> =
                     projects.into_iter().map(|p| p.project_id).collect();
@@ -1144,8 +1373,10 @@ pub async fn download_and_restore_bundle(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn restore_bundle_from_local_file(
     app: AppHandle,
+    session: Option<AppSessionKind>,
     project_id: String,
     source_os: OsKind,
     local_archive_path: String,
@@ -1153,10 +1384,12 @@ pub async fn restore_bundle_from_local_file(
     force_overwrite: bool,
     create_backup: bool,
 ) -> Result<ExtractOutcome, String> {
+    let sess = session.unwrap_or_default();
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let mut cfg = load_config(&paths).map_err(err_str)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let sess_paths = paths.for_session(sess);
+        let effective = sess_paths.with_config_overrides(&cfg);
         let manifest = load_transfers_manifest(&effective).map_err(err_str)?;
 
         let key = BundleRecord::retention_key(&project_id, source_os.as_str());
@@ -1173,7 +1406,7 @@ pub async fn restore_bundle_from_local_file(
 
         let expected_sha = bundle.parts.first().map(|p| p.sha256.clone());
         let outcome = extract_and_link_project(
-            &paths,
+            &sess_paths,
             &mut cfg,
             &bundle,
             vec![(archive_path, expected_sha)],
@@ -1196,12 +1429,63 @@ pub async fn restore_bundle_from_local_file(
 pub async fn set_auto_exit_after_uploads(enabled: bool) -> Result<bool, String> {
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
-        let mut cfg = load_config(&paths).map_err(err_str)?;
-        cfg.transfers.auto_exit_after_uploads = enabled;
-        save_config(&paths, &cfg).map_err(err_str)?;
+        update_config(&paths, |cfg| {
+            cfg.transfers.auto_exit_after_uploads = enabled;
+        })
+        .map_err(err_str)?;
         Ok(enabled)
     })
     .await
+}
+
+fn is_allowed_open_folder_target(target: &PathBuf, paths: &AppPaths, cfg: &SyncConfig) -> bool {
+    let Ok(canon_target) = fs::canonicalize(target) else {
+        return false;
+    };
+    let normalize = |p: &PathBuf| -> String {
+        let s = p.to_string_lossy().to_string();
+        if cfg!(target_os = "windows") {
+            s.to_ascii_lowercase()
+        } else {
+            s
+        }
+    };
+    let target_s = normalize(&canon_target);
+
+    let mut allowed_roots: Vec<PathBuf> = vec![
+        paths.agysync_dir.clone(),
+        paths.suggested_projects_dir(),
+    ];
+    if let Some(def) = &cfg.default_projects_dir {
+        allowed_roots.push(def.clone());
+    }
+    for ws in &cfg.workspaces {
+        allowed_roots.push(ws.local_path.clone());
+    }
+    for sess in [AppSessionKind::Antigravity, AppSessionKind::OpenCode] {
+        let eff = paths.for_session(sess).with_config_overrides(cfg);
+        let manifest = load_transfers_manifest(&eff).unwrap_or_default();
+        let opts = ProjectDiscoveryOptions {
+            current_os: Some(OsKind::current().as_str().to_string()),
+            extra_excludes: cfg.transfers.extra_bundle_excludes.clone(),
+        };
+        if let Ok(projects) = discover_session_projects(&eff, cfg, &manifest, &opts) {
+            for p in projects {
+                allowed_roots.push(p.local_path);
+            }
+        }
+    }
+
+    allowed_roots.into_iter().any(|root| {
+        let Ok(canon_root) = fs::canonicalize(&root) else {
+            return false;
+        };
+        let root_s = normalize(&canon_root);
+        let root_trimmed = root_s.trim_end_matches(['\\', '/']);
+        target_s == root_trimmed
+            || target_s.starts_with(&format!("{root_trimmed}\\"))
+            || target_s.starts_with(&format!("{root_trimmed}/"))
+    })
 }
 
 #[tauri::command]
@@ -1211,14 +1495,20 @@ pub async fn open_local_folder(path: String) -> Result<(), String> {
         if trimmed.is_empty() {
             return Err("La ruta del proyecto está vacía.".to_string());
         }
-        let candidate = PathBuf::from(trimmed);
-        let target = if candidate.is_dir() {
-            candidate
-        } else if let Some(parent) = candidate.parent().filter(|p| p.is_dir()) {
-            parent.to_path_buf()
-        } else {
+        // Reject UNC/network share paths before calling filesystem metadata (prevents SMB/NTLM leaks).
+        if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+            return Err("No se permite abrir rutas de red directamente.".to_string());
+        }
+        let target = PathBuf::from(trimmed);
+        if !target.is_dir() {
             return Err(format!("La carpeta no existe: {trimmed}"));
-        };
+        }
+
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let cfg = load_config(&paths).map_err(err_str)?;
+        if !is_allowed_open_folder_target(&target, &paths, &cfg) {
+            return Err("Por seguridad, solo puedes abrir carpetas de tus proyectos o de AgySync.".to_string());
+        }
 
         #[cfg(target_os = "windows")]
         {
@@ -1234,6 +1524,7 @@ pub async fn open_local_folder(path: String) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
             Command::new("open")
+                .arg("--")
                 .arg(&target)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1245,6 +1536,7 @@ pub async fn open_local_folder(path: String) -> Result<(), String> {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             Command::new("xdg-open")
+                .arg("--")
                 .arg(&target)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1261,10 +1553,12 @@ pub async fn open_local_folder(path: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn remap_project_location(
     app: AppHandle,
+    session: Option<AppSessionKind>,
     project_id: String,
     project_name: String,
     new_path: String,
 ) -> Result<ProjectsOverview, String> {
+    let sess = session.unwrap_or_default();
     run_blocking(move || {
         let trimmed = new_path.trim();
         if trimmed.is_empty() {
@@ -1277,14 +1571,16 @@ pub async fn remap_project_location(
 
         let paths = AppPaths::detect().map_err(err_str)?;
         let mut cfg = load_config(&paths).map_err(err_str)?;
-        let effective = paths.with_config_overrides(&cfg);
+        let effective = paths.for_session(sess).with_config_overrides(&cfg);
 
         upsert_project_workspace_mapping(&mut cfg, &project_id, &project_name, &target);
         save_config(&paths, &cfg).map_err(err_str)?;
-        let _ = rewrite_antigravity_memory_paths(&effective, &cfg, OsKind::current());
+        if sess == AppSessionKind::Antigravity {
+            let _ = rewrite_antigravity_memory_paths(&effective, &cfg, OsKind::current());
+        }
         let _ = app.emit("agysync:refresh", ());
 
-        build_projects_overview_sync()
+        build_projects_overview_sync(sess)
     })
     .await
 }
@@ -1303,11 +1599,19 @@ pub fn start_onboarding_github_login(
     let client = GitHubAuthClient::new().map_err(err_str)?;
     let force_fresh = force_browser_prompt.unwrap_or(false);
 
-    // Cancel any previous in-flight browser login cleanly.
-    if let Ok(mut guard) = oauth_cancel_slot().lock() {
+    // Cancel any previous in-flight browser login cleanly and wait briefly for port release.
+    let canceled_prev = if let Ok(mut guard) = oauth_cancel_slot().lock() {
         if let Some(prev) = guard.take() {
             prev.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
         }
+    } else {
+        false
+    };
+    if canceled_prev {
+        std::thread::sleep(Duration::from_millis(120));
     }
 
     // 1. If the build has an embedded GitHub OAuth App Client ID:
@@ -1380,39 +1684,20 @@ pub fn start_onboarding_github_login(
         });
     }
 
-    // 2. Zero-config login via system GitHub authenticators (GitHub CLI / Git Credential Manager)
-    //    when available on this OS (standard on Windows/macOS).
-    if has_system_github_helper(&client, force_fresh) {
-        log_diagnostic(
-            "INFO",
-            &format!("Onboarding auth: using SystemBrowserHelper (force_fresh={force_fresh})"),
-        );
-        let cancel = Arc::new(AtomicBool::new(false));
-        if let Ok(mut guard) = oauth_cancel_slot().lock() {
-            *guard = Some(Arc::clone(&cancel));
-        }
-        let handle = app.clone();
-
-        std::thread::spawn(move || {
-            let outcome = authenticate_via_system_github(&client, &cancel, force_fresh);
-            clear_cancel_if_matching(&cancel);
-            emit_onboarding_auth_event(&handle, outcome);
-        });
-
-        return Ok(OnboardingAuthStart::SystemBrowserHelper);
-    }
-
-    // 3. Cross-platform fallback (e.g. Linux/CachyOS where `git` does not bundle GCM):
-    //    GitHub Device Flow opens the browser directly with zero external dependencies.
+    // 2. Always use direct browser login (GitHub Device Flow) when no loopback OAuth secret/proxy
+    //    is baked into the build. Never auto-detect or reuse local `gh` / Git Credential Manager
+    //    sessions so the user can always pick or sign in with any GitHub account in their browser.
     log_diagnostic(
         "INFO",
-        "Onboarding auth: no system helper detected; starting GitHub Device Flow fallback",
+        &format!(
+            "Onboarding auth: starting direct browser GitHub Device Flow (force_fresh={force_fresh})"
+        ),
     );
     let resp = client
         .start_device_flow(FALLBACK_PUBLIC_GITHUB_CLIENT_ID)
         .map_err(|e| {
             let msg = err_str(e);
-            log_diagnostic("ERROR", &format!("Fallback Device Flow start failed: {msg}"));
+            log_diagnostic("ERROR", &format!("Browser Device Flow start failed: {msg}"));
             msg
         })?;
     log_diagnostic(
@@ -1428,46 +1713,6 @@ pub fn start_onboarding_github_login(
         device_code: resp.device_code,
         interval: resp.interval,
     })
-}
-
-fn has_system_github_helper(client: &GitHubAuthClient, force_fresh: bool) -> bool {
-    if !force_fresh {
-        if let Some(tok) = try_gh_cli_token() {
-            if client.get_authenticated_user(&tok).is_ok() {
-                log_diagnostic("INFO", "Detected valid active `gh auth token` session");
-                return true;
-            }
-            log_diagnostic("WARN", "Ignoring `gh auth token`: GitHub API validation failed");
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let gcm = has_git_credential_manager();
-        log_diagnostic("INFO", &format!("git credential-manager available: {gcm}"));
-        gcm
-    }
-    #[cfg(target_os = "linux")]
-    {
-        log_diagnostic(
-            "INFO",
-            "Skipping `git-credential-manager` check on Linux; using direct Device Flow browser auth",
-        );
-        false
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn has_git_credential_manager() -> bool {
-    let mut cmd = Command::new("git");
-    cmd.args(["credential-manager", "--version"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.status().map(|s| s.success()).unwrap_or(false)
 }
 
 fn clear_cancel_if_matching(cancel: &Arc<AtomicBool>) {
@@ -1498,174 +1743,6 @@ fn emit_onboarding_auth_event(app: &AppHandle, outcome: Result<String, (bool, St
     let _ = app.emit("agysync:onboarding-auth", evt);
 }
 
-fn authenticate_via_system_github(
-    client: &GitHubAuthClient,
-    cancel: &AtomicBool,
-    force_fresh: bool,
-) -> Result<String, (bool, String)> {
-    // A. If user did not explicitly request switching accounts, reuse active GitHub CLI session immediately.
-    if !force_fresh {
-        if let Some(token) = try_gh_cli_token() {
-            if let Ok(username) = persist_verified_token(client, &token) {
-                return Ok(username);
-            }
-        }
-    }
-
-    if cancel.load(Ordering::SeqCst) {
-        return Err((true, "Inicio de sesión cancelado.".to_string()));
-    }
-
-    // B. Use official Git Credential Manager (bundled with Git on Windows/macOS/Linux),
-    // which opens the native GitHub browser login automatically if no session is stored.
-    if force_fresh {
-        let _ = erase_gcm_github_credential();
-    }
-
-    if let Some(token) = try_git_credential_manager_token(cancel, force_fresh)? {
-        let username = persist_verified_token(client, &token).map_err(|e| (false, e))?;
-        return Ok(username);
-    }
-
-    Err((
-        false,
-        "No pudimos abrir el inicio de sesión de GitHub automáticamente en este equipo. Comprueba que Git esté instalado e inténtalo de nuevo."
-            .to_string(),
-    ))
-}
-
-fn persist_verified_token(client: &GitHubAuthClient, token: &str) -> Result<String, String> {
-    let paths = AppPaths::detect().map_err(err_str)?;
-    let mut cfg = load_config(&paths).map_err(err_str)?;
-    let store = KeyringSecretStore::default();
-    let user = store_authorized_user(&paths, &mut cfg, client, &store, token).map_err(|e| {
-        let msg = err_str(e);
-        log_diagnostic("ERROR", &format!("Failed to persist verified GitHub token: {msg}"));
-        msg
-    })?;
-    log_diagnostic("INFO", &format!("GitHub account authorized and stored: @{}", user.login));
-    Ok(user.login)
-}
-
-fn try_gh_cli_token() -> Option<String> {
-    let mut cmd = Command::new("gh");
-    cmd.args(["auth", "token"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if tok.is_empty() {
-        None
-    } else {
-        Some(tok)
-    }
-}
-
-fn erase_gcm_github_credential() -> Result<(), String> {
-    let mut cmd = Command::new("git");
-    cmd.args(["credential-manager", "erase"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd.spawn().map_err(err_str)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"protocol=https\nhost=github.com\n\n");
-    }
-    let _ = child.wait();
-    Ok(())
-}
-
-fn try_git_credential_manager_token(
-    cancel: &AtomicBool,
-    force_interactive: bool,
-) -> Result<Option<String>, (bool, String)> {
-    let mut cmd = Command::new("git");
-    cmd.args(["credential-manager", "get"])
-        .env("GCM_PROVIDER", "github")
-        .env(
-            "GCM_INTERACTIVE",
-            if force_interactive { "always" } else { "auto" },
-        )
-        .env("GCM_GUI_PROMPT", "true")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return Ok(None),
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"protocol=https\nhost=github.com\n\n");
-    }
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(300);
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err((true, "Inicio de sesión cancelado.".to_string()));
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err((
-                false,
-                "Se agotó el tiempo de espera para completar el inicio de sesión en el navegador."
-                    .to_string(),
-            ));
-        }
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
-            Err(e) => return Err((false, e.to_string())),
-        }
-    }
-
-    let output = child.wait_with_output().map_err(|e| (false, e.to_string()))?;
-    if !output.status.success() {
-        let stderr_txt = String::from_utf8_lossy(&output.stderr);
-        log_diagnostic(
-            "WARN",
-            &format!(
-                "git credential-manager get failed (status={:?}): {}",
-                output.status.code(),
-                stderr_txt.trim()
-            ),
-        );
-        return Ok(None);
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        if let Some(pwd) = line.strip_prefix("password=") {
-            let trimmed = pwd.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_string()));
-            }
-        }
-    }
-    Ok(None)
-}
-
 #[tauri::command]
 pub fn cancel_onboarding_github_login() -> Result<(), String> {
     if let Ok(mut guard) = oauth_cancel_slot().lock() {
@@ -1677,63 +1754,68 @@ pub fn cancel_onboarding_github_login() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn poll_onboarding_device_auth(device_code: String) -> Result<OnboardingDevicePoll, String> {
-    let paths = AppPaths::detect().map_err(err_str)?;
-    let mut cfg = load_config(&paths).map_err(err_str)?;
-    let client_id = resolve_github_client_id(&cfg.auth)
-        .unwrap_or_else(|_| FALLBACK_PUBLIC_GITHUB_CLIENT_ID.to_string());
-    let client = GitHubAuthClient::new().map_err(err_str)?;
+pub async fn poll_onboarding_device_auth(
+    device_code: String,
+) -> Result<OnboardingDevicePoll, String> {
+    run_blocking(move || {
+        let paths = AppPaths::detect().map_err(err_str)?;
+        let mut cfg = load_config(&paths).map_err(err_str)?;
+        let client_id = resolve_github_client_id(&cfg.auth)
+            .unwrap_or_else(|_| FALLBACK_PUBLIC_GITHUB_CLIENT_ID.to_string());
+        let client = GitHubAuthClient::new().map_err(err_str)?;
 
-    match client
-        .poll_device_token_once(&client_id, &device_code)
-        .map_err(|e| {
-            let msg = err_str(e);
-            log_diagnostic("ERROR", &format!("Device Flow poll HTTP error: {msg}"));
-            msg
-        })?
-    {
-        DevicePollResult::Authorized { access_token, .. } => {
-            let store = KeyringSecretStore::default();
-            let user = store_authorized_user(&paths, &mut cfg, &client, &store, &access_token)
-                .map_err(|e| {
-                    let msg = err_str(e);
-                    log_diagnostic(
-                        "ERROR",
-                        &format!("Device Flow authorized but failed saving token/user: {msg}"),
-                    );
-                    msg
-                })?;
-            log_diagnostic(
-                "INFO",
-                &format!("Device Flow login completed cleanly as @{}", user.login),
-            );
-            Ok(OnboardingDevicePoll {
-                status: "authorized".to_string(),
-                username: Some(user.login),
+        match client
+            .poll_device_token_once(&client_id, &device_code)
+            .map_err(|e| {
+                let msg = err_str(e);
+                log_diagnostic("ERROR", &format!("Device Flow poll HTTP error: {msg}"));
+                msg
+            })?
+        {
+            DevicePollResult::Authorized { access_token, .. } => {
+                let store = KeyringSecretStore::default();
+                let user = store_authorized_user(&paths, &mut cfg, &client, &store, &access_token)
+                    .map_err(|e| {
+                        let msg = err_str(e);
+                        log_diagnostic(
+                            "ERROR",
+                            &format!("Device Flow authorized but failed saving token/user: {msg}"),
+                        );
+                        msg
+                    })?;
+                log_diagnostic(
+                    "INFO",
+                    &format!("Device Flow login completed cleanly as @{}", user.login),
+                );
+                Ok(OnboardingDevicePoll {
+                    status: "authorized".to_string(),
+                    username: Some(user.login),
+                    interval_secs: None,
+                })
+            }
+            DevicePollResult::AuthorizationPending => Ok(OnboardingDevicePoll {
+                status: "pending".to_string(),
+                username: None,
                 interval_secs: None,
-            })
+            }),
+            DevicePollResult::SlowDown { interval_secs } => Ok(OnboardingDevicePoll {
+                status: "slow_down".to_string(),
+                username: None,
+                interval_secs: Some(interval_secs),
+            }),
+            DevicePollResult::Expired => Ok(OnboardingDevicePoll {
+                status: "expired".to_string(),
+                username: None,
+                interval_secs: None,
+            }),
+            DevicePollResult::AccessDenied => Ok(OnboardingDevicePoll {
+                status: "access_denied".to_string(),
+                username: None,
+                interval_secs: None,
+            }),
         }
-        DevicePollResult::AuthorizationPending => Ok(OnboardingDevicePoll {
-            status: "pending".to_string(),
-            username: None,
-            interval_secs: None,
-        }),
-        DevicePollResult::SlowDown { interval_secs } => Ok(OnboardingDevicePoll {
-            status: "slow_down".to_string(),
-            username: None,
-            interval_secs: Some(interval_secs),
-        }),
-        DevicePollResult::Expired => Ok(OnboardingDevicePoll {
-            status: "expired".to_string(),
-            username: None,
-            interval_secs: None,
-        }),
-        DevicePollResult::AccessDenied => Ok(OnboardingDevicePoll {
-            status: "access_denied".to_string(),
-            username: None,
-            interval_secs: None,
-        }),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1741,7 +1823,7 @@ pub fn onboarding_check_antigravity(
     custom_gemini_dir: Option<String>,
 ) -> Result<OnboardingAntigravityCheck, String> {
     let paths = AppPaths::detect().map_err(err_str)?;
-    let mut cfg = load_config(&paths).map_err(err_str)?;
+    let cfg = load_config(&paths).map_err(err_str)?;
 
     if let Some(raw) = custom_gemini_dir {
         let trimmed = raw.trim();
@@ -1758,8 +1840,26 @@ pub fn onboarding_check_antigravity(
                     chosen = parent.to_path_buf();
                 }
             }
-            cfg.gemini_dir_override = Some(chosen);
-            save_config(&paths, &cfg).map_err(err_str)?;
+            let base_eff = paths.with_config_overrides(&cfg);
+            if !is_vault_isolated(&base_eff.vault_dir, &chosen) {
+                return Err(
+                    "La carpeta seleccionada no puede contener el almacén interno de AgySync."
+                        .to_string(),
+                );
+            }
+            let candidate_agy = chosen.join("antigravity");
+            if !candidate_agy.is_dir() {
+                return Ok(OnboardingAntigravityCheck {
+                    detected: false,
+                    path: candidate_agy.to_string_lossy().to_string(),
+                });
+            }
+            update_config(&paths, |c| c.gemini_dir_override = Some(chosen.clone()))
+                .map_err(err_str)?;
+            return Ok(OnboardingAntigravityCheck {
+                detected: true,
+                path: candidate_agy.to_string_lossy().to_string(),
+            });
         }
     }
 
@@ -1814,7 +1914,7 @@ pub async fn set_permanent_machine_name(machine_name: String) -> Result<String, 
         if trimmed.is_empty() {
             return Err("El nombre del equipo no puede estar vacío.".to_string());
         }
-        let cleaned: String = trimmed.chars().take(40).collect();
+        let cleaned: String = trimmed.chars().take(MAX_MACHINE_NAME_LEN).collect();
         let paths = AppPaths::detect().map_err(err_str)?;
         let mut cfg = load_config(&paths).map_err(err_str)?;
         // Permanent once explicitly chosen, unless empty/unset previously.
@@ -1827,13 +1927,16 @@ pub async fn set_permanent_machine_name(machine_name: String) -> Result<String, 
             return Ok(cfg.machine_name.clone().unwrap_or(cleaned));
         }
         let machine_id = ensure_persisted_machine_id(&paths, &mut cfg);
-        cfg.machine_name = Some(cleaned.clone());
-        save_config(&paths, &cfg).map_err(err_str)?;
+        let cleaned_clone = cleaned.clone();
+        cfg = update_config(&paths, |c| {
+            c.machine_name = Some(cleaned_clone);
+        })
+        .map_err(err_str)?;
 
         let effective = paths.with_config_overrides(&cfg);
         let store = KeyringSecretStore::default();
         let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
-        if let Ok(ov) = build_projects_overview_sync() {
+        if let Ok(ov) = build_projects_overview_sync(AppSessionKind::Antigravity) {
             let local_ids: std::collections::BTreeSet<String> =
                 ov.projects.iter().map(|p| p.project_id.clone()).collect();
             let _ = record_local_machine_presence(
@@ -1870,8 +1973,10 @@ pub async fn resolve_project_github_url(git_remote: String) -> Result<ResolvedGi
 #[tauri::command]
 pub async fn archive_machine(
     app: AppHandle,
+    session: Option<AppSessionKind>,
     machine_id: String,
 ) -> Result<ProjectsOverview, String> {
+    let sess = session.unwrap_or_default();
     run_blocking(move || {
         let paths = AppPaths::detect().map_err(err_str)?;
         let mut cfg = load_config(&paths).map_err(err_str)?;
@@ -1883,11 +1988,13 @@ pub async fn archive_machine(
         if trimmed == current_id {
             return Err("No puedes retirar el equipo actual.".to_string());
         }
+        let sess_paths = paths.for_session(sess);
         let store = KeyringSecretStore::default();
         let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
-        archive_machine_in_manifest(&paths, &cfg, token.as_deref(), trimmed).map_err(err_str)?;
+        archive_machine_in_manifest(&sess_paths, &cfg, token.as_deref(), trimmed)
+            .map_err(err_str)?;
         let _ = app.emit("agysync:refresh", ());
-        build_projects_overview_sync()
+        build_projects_overview_sync(sess)
     })
     .await
 }
@@ -1911,7 +2018,7 @@ pub async fn complete_onboarding(
                     .map(str::trim)
                     .is_none_or(|s| s.is_empty())
             {
-                cfg.machine_name = Some(trimmed.chars().take(40).collect());
+                cfg.machine_name = Some(trimmed.chars().take(MAX_MACHINE_NAME_LEN).collect());
             }
         }
         let trimmed = default_projects_dir.trim();
@@ -1935,7 +2042,7 @@ pub async fn complete_onboarding(
         let store = KeyringSecretStore::default();
         let token = resolve_active_token_or_recover(&store, cfg.auth.github_username.is_some());
         if token.is_some() {
-            if let Ok(ov) = build_projects_overview_sync() {
+            if let Ok(ov) = build_projects_overview_sync(AppSessionKind::Antigravity) {
                 let local_ids: std::collections::BTreeSet<String> =
                     ov.projects.iter().map(|p| p.project_id.clone()).collect();
                 let _ = record_local_machine_presence(
@@ -1950,7 +2057,7 @@ pub async fn complete_onboarding(
 
         update_tray_health(&app, TrayHealth::Synced);
         let _ = app.emit("agysync:refresh", ());
-        build_dashboard_snapshot_sync()
+        build_dashboard_snapshot_sync(AppSessionKind::Antigravity)
     })
     .await
 }

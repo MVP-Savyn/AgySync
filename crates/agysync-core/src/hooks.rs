@@ -111,7 +111,16 @@ fn load_hooks_object(hooks_path: &Path) -> Result<Map<String, Value>> {
 
 fn quote_command_path(path: &Path) -> String {
     let s = path.to_string_lossy();
-    format!("\"{}\"", s.replace('"', "\\\""))
+    #[cfg(unix)]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows `cmd.exe` does not interpret `\"` as an escaped quote and expands `%VAR%`.
+        let sanitized = s.replace(['"', '\r', '\n'], "");
+        format!("\"{sanitized}\"")
+    }
 }
 
 #[cfg(test)]

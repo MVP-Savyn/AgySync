@@ -1,4 +1,32 @@
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
+
+/** Open an external URL only after verifying it uses strict `https://` and an allowed host (if specified). */
+export async function openSafeHttpsUrl(
+  rawUrl: string,
+  allowedHostSuffixes?: string[]
+): Promise<void> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Enlace externo no válido.");
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+    throw new Error("Por seguridad, solo se abren enlaces HTTPS válidos.");
+  }
+  if (allowedHostSuffixes && allowedHostSuffixes.length > 0) {
+    const host = parsed.hostname.toLowerCase();
+    const ok = allowedHostSuffixes.some((suffix) => {
+      const s = suffix.toLowerCase();
+      return s.startsWith(".") ? host === s.slice(1) || host.endsWith(s) : host === s;
+    });
+    if (!ok) {
+      throw new Error(`Dominio no permitido: ${host}`);
+    }
+  }
+  await openUrl(parsed.toString());
+}
 
 export type TrayHealth =
   | "synced"
@@ -8,6 +36,8 @@ export type TrayHealth =
   | "paused";
 
 export type OsKind = "windows" | "linux" | "macos";
+
+export type AppSessionKind = "antigravity" | "opencode";
 
 export type BundleProviderKind = "github_release" | "gofile";
 
@@ -57,6 +87,15 @@ export interface GitConfig {
   auto_push: boolean;
 }
 
+export interface OpenCodeConfig {
+  enabled: boolean;
+  branch: string;
+  config_dir_override: string | null;
+  data_dir_override: string | null;
+  sync_config: boolean;
+  sync_sessions_db: boolean;
+}
+
 export interface AuthConfig {
   github_client_id: string | null;
   github_username: string | null;
@@ -86,6 +125,7 @@ export interface SyncConfig {
   scope: SyncScopeConfig;
   sanitizer: SanitizerConfig;
   git: GitConfig;
+  opencode: OpenCodeConfig;
   auth: AuthConfig;
   transfers: TransferConfig;
 }
@@ -168,6 +208,7 @@ export interface DiscoveredProject {
 
 export interface UploadJob {
   job_id: string;
+  session?: AppSessionKind;
   project_id: string;
   project_name: string;
   local_path: string;
@@ -247,7 +288,14 @@ export type RestoreBundleResponse =
       reason: string;
     };
 
+export interface SessionQueueEvent {
+  session: AppSessionKind;
+  queue: UploadQueueFile;
+}
+
 export interface DashboardSnapshot {
+  active_session: AppSessionKind;
+  opencode_detected: boolean;
   config: SyncConfig;
   state: SyncState;
   authenticated: boolean;
@@ -278,9 +326,6 @@ export type OnboardingAuthStart =
       user_code: string;
       device_code: string;
       interval: number;
-    }
-  | {
-      mode: "system_browser_helper";
     };
 
 export interface OnboardingAuthEvent {
@@ -358,10 +403,12 @@ export interface DoctorReport {
 }
 
 export const api = {
-  getSnapshot: () => invoke<DashboardSnapshot>("get_dashboard_snapshot"),
+  getSnapshot: (session: AppSessionKind = "antigravity") =>
+    invoke<DashboardSnapshot>("get_dashboard_snapshot", { session }),
   saveConfig: (config: SyncConfig) =>
     invoke<SyncConfig>("save_sync_config", { config }),
-  syncNow: () => invoke<SyncReport>("trigger_sync_now"),
+  syncNow: (session: AppSessionKind = "antigravity") =>
+    invoke<SyncReport>("trigger_sync_now", { session }),
   togglePause: () => invoke<boolean>("toggle_pause"),
   installHooks: () => invoke<string>("install_agysync_hooks"),
   uninstallHooks: () => invoke<boolean>("uninstall_agysync_hooks"),
@@ -381,37 +428,68 @@ export const api = {
   resolveConflict: (
     relativePath: string,
     conflictCopyPath: string,
-    strategy: "keep_main" | "use_conflict" | "keep_both"
+    strategy: "keep_main" | "use_conflict" | "keep_both",
+    session: AppSessionKind = "antigravity"
   ) =>
     invoke<void>("resolve_conflict_item", {
+      session,
       relativePath,
       conflictCopyPath,
       strategy,
     }),
+  resolveAllConflicts: (
+    strategy: "keep_main" | "use_conflict" | "keep_both",
+    session: AppSessionKind = "antigravity"
+  ) =>
+    invoke<number>("resolve_all_conflicts", {
+      session,
+      strategy,
+    }),
 
   // Project transfer & detached background queue
-  getProjectsOverview: () => invoke<ProjectsOverview>("get_projects_overview"),
-  refreshRemoteTransfers: () => invoke<ProjectsOverview>("refresh_remote_transfers"),
+  getProjectsOverview: (session: AppSessionKind = "antigravity") =>
+    invoke<ProjectsOverview>("get_projects_overview", { session }),
+  refreshRemoteTransfers: (session: AppSessionKind = "antigravity") =>
+    invoke<ProjectsOverview>("refresh_remote_transfers", { session }),
   enqueueProjectUpload: (
     projectId: string,
     preferredProvider: BundleProviderKind | null,
-    gofileConsentGranted: boolean
+    gofileConsentGranted: boolean,
+    session: AppSessionKind = "antigravity"
   ) =>
     invoke<UploadJob>("enqueue_project_upload", {
+      session,
       projectId,
       preferredProvider,
       gofileConsentGranted,
     }),
-  enqueueAllProjectsUpload: (onlyModified: boolean) =>
-    invoke<UploadJob[]>("enqueue_all_projects_upload", { onlyModified }),
-  getUploadQueueStatus: () => invoke<UploadQueueFile>("get_upload_queue_status"),
-  cancelUploadJob: (jobId: string) =>
-    invoke<boolean>("cancel_upload_job_cmd", { jobId }),
-  cancelAllUploadJobs: () => invoke<number>("cancel_all_upload_jobs_cmd"),
-  dismissUploadJob: (jobId: string) =>
-    invoke<boolean>("dismiss_upload_job_cmd", { jobId }),
-  retryUploadJob: (jobId: string, gofileConsentGranted: boolean) =>
-    invoke<boolean>("retry_upload_job_cmd", { jobId, gofileConsentGranted }),
+  enqueueAllProjectsUpload: (
+    onlyModified: boolean,
+    session: AppSessionKind = "antigravity"
+  ) =>
+    invoke<UploadJob[]>("enqueue_all_projects_upload", { session, onlyModified }),
+  getUploadQueueStatus: (session: AppSessionKind = "antigravity") =>
+    invoke<UploadQueueFile>("get_upload_queue_status", { session }),
+  cancelUploadJob: (
+    jobId: string,
+    session: AppSessionKind = "antigravity"
+  ) => invoke<boolean>("cancel_upload_job_cmd", { session, jobId }),
+  cancelAllUploadJobs: (session: AppSessionKind = "antigravity") =>
+    invoke<number>("cancel_all_upload_jobs_cmd", { session }),
+  dismissUploadJob: (
+    jobId: string,
+    session: AppSessionKind = "antigravity"
+  ) => invoke<boolean>("dismiss_upload_job_cmd", { session, jobId }),
+  retryUploadJob: (
+    jobId: string,
+    gofileConsentGranted: boolean,
+    session: AppSessionKind = "antigravity"
+  ) =>
+    invoke<boolean>("retry_upload_job_cmd", {
+      session,
+      jobId,
+      gofileConsentGranted,
+    }),
   setDefaultProjectsDir: (dir: string) =>
     invoke<string>("set_default_projects_dir", { dir }),
   openLocalFolder: (path: string) =>
@@ -421,9 +499,11 @@ export const api = {
   remapProjectLocation: (
     projectId: string,
     projectName: string,
-    newPath: string
+    newPath: string,
+    session: AppSessionKind = "antigravity"
   ) =>
     invoke<ProjectsOverview>("remap_project_location", {
+      session,
       projectId,
       projectName,
       newPath,
@@ -433,9 +513,11 @@ export const api = {
     sourceOs: OsKind,
     destDir: string,
     forceOverwrite: boolean,
-    createBackup: boolean
+    createBackup: boolean,
+    session: AppSessionKind = "antigravity"
   ) =>
     invoke<RestoreBundleResponse>("download_and_restore_bundle", {
+      session,
       projectId,
       sourceOs,
       destDir,
@@ -448,9 +530,11 @@ export const api = {
     localArchivePath: string,
     destDir: string,
     forceOverwrite: boolean,
-    createBackup: boolean
+    createBackup: boolean,
+    session: AppSessionKind = "antigravity"
   ) =>
     invoke<ExtractOutcome>("restore_bundle_from_local_file", {
+      session,
       projectId,
       sourceOs,
       localArchivePath,
@@ -480,8 +564,10 @@ export const api = {
     invoke<OnboardingIntegrationResult>("onboarding_activate_integration"),
   setPermanentMachineName: (machineName: string) =>
     invoke<string>("set_permanent_machine_name", { machineName }),
-  archiveMachine: (machineId: string) =>
-    invoke<ProjectsOverview>("archive_machine", { machineId }),
+  archiveMachine: (
+    machineId: string,
+    session: AppSessionKind = "antigravity"
+  ) => invoke<ProjectsOverview>("archive_machine", { session, machineId }),
   completeOnboarding: (defaultProjectsDir: string, machineName: string | null) =>
     invoke<DashboardSnapshot>("complete_onboarding", {
       defaultProjectsDir,

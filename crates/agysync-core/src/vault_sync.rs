@@ -6,6 +6,7 @@ use crate::models::{ConflictRecord, OsKind, SyncConfig, SyncReport, SyncState};
 use crate::path_mapper::PathMapper;
 use crate::sanitizer::Sanitizer;
 use chrono::{DateTime, Utc};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,7 +57,8 @@ struct VaultFileRecord {
 impl VaultSyncEngine {
     pub fn new(paths: AppPaths, config: SyncConfig, os: OsKind) -> Result<Self> {
         let effective_paths = paths.with_config_overrides(&config);
-        let mapper = PathMapper::new(os, &effective_paths.home_dir, &config.workspaces);
+        let mapped_workspaces = effective_workspaces_for_mapping(&config);
+        let mapper = PathMapper::new(os, &effective_paths.home_dir, &mapped_workspaces);
         let sanitizer = Sanitizer::from_config(&config.sanitizer)?;
         let exclusions = ExclusionEngine::from_scope(&config.scope)?;
         Ok(Self {
@@ -217,9 +219,10 @@ impl VaultSyncEngine {
                         None => {
                             self.write_vault_entry_to_live(&rel_path, &v.raw_bytes)?;
                             report.copied += 1;
+                            let canon = canonicalize_text_lf(&v.raw_bytes);
                             state.manifest.insert(
                                 rel_path.clone(),
-                                manifest_entry_from_bytes(&v.raw_bytes, v.mtime_secs),
+                                manifest_entry_from_bytes(&canon, v.mtime_secs),
                             );
                         }
                         // Previously synced, and untouched in Vault -> intentional local deletion.
@@ -231,9 +234,10 @@ impl VaultSyncEngine {
                             report.warnings.push(format!(
                                 "Restored remotely modified file that was deleted locally: {rel_path}"
                             ));
+                            let canon = canonicalize_text_lf(&v.raw_bytes);
                             state.manifest.insert(
                                 rel_path.clone(),
-                                manifest_entry_from_bytes(&v.raw_bytes, v.mtime_secs),
+                                manifest_entry_from_bytes(&canon, v.mtime_secs),
                             );
                         }
                     }
@@ -259,9 +263,10 @@ impl VaultSyncEngine {
                 }
                 (Some(l), Some(v)) => {
                     if l.canonical_sha256 == v.sha256 {
+                        let canon = canonicalize_text_lf(&v.raw_bytes);
                         state.manifest.insert(
                             rel_path.clone(),
-                            manifest_entry_from_bytes(&v.raw_bytes, v.mtime_secs),
+                            manifest_entry_from_bytes(&canon, v.mtime_secs),
                         );
                         continue;
                     }
@@ -271,9 +276,10 @@ impl VaultSyncEngine {
                         Some(base) if l.canonical_sha256 == base => {
                             self.write_vault_entry_to_live(&rel_path, &v.raw_bytes)?;
                             report.updated += 1;
+                            let canon = canonicalize_text_lf(&v.raw_bytes);
                             state.manifest.insert(
                                 rel_path.clone(),
-                                manifest_entry_from_bytes(&v.raw_bytes, v.mtime_secs),
+                                manifest_entry_from_bytes(&canon, v.mtime_secs),
                             );
                         }
                         // Clean local edit: Vault matches base -> do not clobber local edits.
@@ -334,13 +340,15 @@ impl VaultSyncEngine {
         }
 
         // 3. Update manifest for both main and conflict copy so neither is spuriously deleted.
+        let winner_lf = canonicalize_text_lf(winner_canon);
+        let loser_lf = canonicalize_text_lf(loser_canon);
         state.manifest.insert(
             rel_path.to_string(),
-            manifest_entry_from_bytes(winner_canon, winner_mtime),
+            manifest_entry_from_bytes(&winner_lf, winner_mtime),
         );
         state.manifest.insert(
             conflict_rel.clone(),
-            manifest_entry_from_bytes(loser_canon, now.timestamp()),
+            manifest_entry_from_bytes(&loser_lf, now.timestamp()),
         );
 
         let record = ConflictRecord {
@@ -552,13 +560,19 @@ impl VaultSyncEngine {
                     let mapped = self.mapper.normalize_file(live_path, text)?;
                     let sanitized = self.sanitizer.sanitize_str(&mapped);
                     let redacted = sanitized.was_redacted();
-                    (sanitized.content.into_bytes(), redacted)
+                    (
+                        canonicalize_text_lf(sanitized.content.as_bytes()).into_owned(),
+                        redacted,
+                    )
                 }
                 Err(_) => (raw_bytes, false),
             }
         } else {
             let (sanitized_bytes, hits) = self.sanitizer.sanitize_bytes(&raw_bytes);
-            (sanitized_bytes, !hits.is_empty())
+            (
+                canonicalize_text_lf(&sanitized_bytes).into_owned(),
+                !hits.is_empty(),
+            )
         };
 
         let canonical_sha256 = sha256_bytes(&canonical_bytes);
@@ -602,7 +616,7 @@ impl VaultSyncEngine {
                 ExclusionDecision::Include => {
                     let raw_bytes = fs::read(entry.path())
                         .map_err(|e| AgySyncError::io_path(entry.path(), e))?;
-                    let sha256 = sha256_bytes(&raw_bytes);
+                    let sha256 = sha256_bytes(&canonicalize_text_lf(&raw_bytes));
                     let mtime_secs = file_mtime_unix_secs(entry.path());
                     files.insert(
                         rel,
@@ -687,6 +701,41 @@ impl VaultSyncEngine {
             "Vault path outside supported sync scope: {rel_path}"
         )))
     }
+}
+
+/// Normalize CRLF -> LF for valid UTF-8 text payloads (without NUL bytes) so line-ending
+/// differences between Windows and Unix never cause spurious conflicts or mismatched hashes.
+fn canonicalize_text_lf(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if !bytes.contains(&b'\r') || bytes.contains(&0) {
+        return Cow::Borrowed(bytes);
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Cow::Borrowed(bytes);
+    };
+    if !text.contains("\r\n") {
+        return Cow::Borrowed(bytes);
+    }
+    Cow::Owned(text.replace("\r\n", "\n").into_bytes())
+}
+
+/// Include `config.default_projects_dir` as a synthetic `projects` workspace mapping when no
+/// explicit `projects` alias is registered in `config.workspaces`, so `{{AGY_WS:projects}}`
+/// tokens in Vault round-trip cleanly across machines and fresh installs.
+pub fn effective_workspaces_for_mapping(config: &SyncConfig) -> Vec<crate::models::WorkspaceMapping> {
+    let mut out = config.workspaces.clone();
+    if let Some(dir) = &config.default_projects_dir {
+        let has_projects_alias = out.iter().any(|w| w.alias.eq_ignore_ascii_case("projects"));
+        if !has_projects_alias && !dir.as_os_str().is_empty() {
+            out.push(crate::models::WorkspaceMapping {
+                alias: "projects".to_string(),
+                local_path: dir.clone(),
+                project_id: None,
+                last_synced_sha256: None,
+                last_synced_at_unix_secs: None,
+            });
+        }
+    }
+    out
 }
 
 /// Generate a conflict copy path preserving the original file extension:
@@ -864,5 +913,76 @@ mod tests {
             .join(&conflict.conflict_copy_path)
             .exists());
         assert!(shared_vault.join(&conflict.conflict_copy_path).exists());
+    }
+
+    #[test]
+    fn crlf_in_vault_and_default_projects_dir_do_not_trigger_false_conflicts() {
+        let tmp = TempDir::new().unwrap();
+        let shared_vault = tmp.path().join("vault");
+        let projects_root = tmp.path().join("PROJECTS");
+        let home = tmp.path().join("home");
+        let paths = AppPaths::from_roots(
+            home.clone(),
+            home.join(".gemini"),
+            home.join(".agysync"),
+        );
+        let mut paths_with_vault = paths.clone();
+        paths_with_vault.vault_dir = shared_vault.clone();
+
+        // Empty `workspaces`, only `default_projects_dir` configured (same as fresh onboarding).
+        let cfg = SyncConfig {
+            default_projects_dir: Some(projects_root.clone()),
+            ..Default::default()
+        };
+
+        let engine = VaultSyncEngine::new(paths_with_vault, cfg, OsKind::Windows).unwrap();
+        let clock = FixedClock(Utc.with_ymd_and_hms(2026, 12, 17, 13, 30, 0).unwrap());
+
+        // Vault has CRLF blobs AND {{AGY_WS:projects}} token (simulating Windows autocrlf clone).
+        atomic_write_str(
+            &shared_vault.join("brain/conv-1/plan.md"),
+            "# Plan\r\nPath: {{AGY_WS:projects}}/MyApp/README.md\r\n",
+        )
+        .unwrap();
+        atomic_write_str(
+            &shared_vault.join("brain/conv-1/plan.md.metadata.json"),
+            "{\r\n  \"summary\": \"ok\",\r\n  \"userFacing\": true\r\n}",
+        )
+        .unwrap();
+        atomic_write_str(
+            &shared_vault.join("annotations/conv-1.pbtxt"),
+            "title:\"Demo\"\r\n",
+        )
+        .unwrap();
+
+        // Live has equivalent LF files and concrete local path.
+        atomic_write_str(
+            &paths.antigravity_dir.join("brain/conv-1/plan.md"),
+            &format!(
+                "# Plan\nPath: {}\\MyApp\\README.md\n",
+                projects_root.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        atomic_write_str(
+            &paths.antigravity_dir.join("brain/conv-1/plan.md.metadata.json"),
+            "{\n  \"summary\": \"ok\",\n  \"userFacing\": true\n}",
+        )
+        .unwrap();
+        atomic_write_str(
+            &paths.antigravity_dir.join("annotations/conv-1.pbtxt"),
+            "title:\"Demo\"\n",
+        )
+        .unwrap();
+
+        // Empty manifest (fresh install / post-onboarding pull) MUST yield zero conflicts!
+        let mut state = SyncState::default();
+        let pull_rep = engine.import_from_vault(&mut state, &clock).unwrap();
+        assert!(pull_rep.conflicts.is_empty(), "got unexpected conflicts: {:?}", pull_rep.conflicts);
+        assert!(state.conflicts.is_empty());
+
+        let push_rep = engine.export_to_vault(&mut state, &clock).unwrap();
+        assert!(push_rep.conflicts.is_empty());
+        assert_eq!(push_rep.updated, 0);
     }
 }

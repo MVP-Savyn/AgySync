@@ -1246,6 +1246,143 @@ body {
   border: 1px solid var(--border-subtle);
 }
 
+.session-morph-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  margin-top: 8px;
+  padding: 0;
+  border-radius: 15px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(15, 23, 42, 0.42);
+  box-shadow:
+    0 6px 20px rgba(2, 6, 23, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(12px);
+  cursor: pointer;
+  perspective: 420px;
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 220ms ease,
+    background-color 220ms ease,
+    box-shadow 260ms ease;
+}
+
+.session-morph-btn:hover {
+  transform: translateY(-2px) scale(1.05);
+  border-color: rgba(96, 165, 250, 0.45);
+  box-shadow:
+    0 10px 26px rgba(59, 130, 246, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.session-morph-btn:active {
+  transform: scale(0.93);
+}
+
+.session-morph-btn.pulsing {
+  animation: sessionSwitchPop 420ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes sessionSwitchPop {
+  0% {
+    transform: scale(0.9);
+  }
+  45% {
+    transform: scale(1.08);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.session-morph-stage {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+}
+
+.session-logo-face {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transform: rotateY(82deg) scale(0.62);
+  filter: blur(4px);
+  pointer-events: none;
+  transition:
+    transform 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 260ms ease,
+    filter 280ms ease;
+}
+
+.session-logo-face.agy-face {
+  transform: rotateY(-82deg) scale(0.62);
+}
+
+.session-logo-face.visible {
+  opacity: 1;
+  transform: rotateY(0deg) scale(1);
+  filter: blur(0px);
+}
+
+.session-logo-img {
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 2px 6px rgba(59, 130, 246, 0.25));
+}
+
+.session-logo-svg {
+  width: 22px;
+  height: 26px;
+  display: block;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.25));
+}
+
+.session-logo-svg .oc-frame {
+  fill: #f1ecec;
+}
+
+.session-logo-svg .oc-inner {
+  fill: #5a5555;
+}
+
+@media (prefers-color-scheme: light) {
+  .session-morph-btn {
+    border-color: rgba(15, 23, 42, 0.12);
+    background: rgba(255, 255, 255, 0.72);
+    box-shadow:
+      0 6px 18px rgba(15, 23, 42, 0.1),
+      inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  }
+
+  .session-logo-svg .oc-frame {
+    fill: #211e1e;
+  }
+
+  .session-logo-svg .oc-inner {
+    fill: #cfcecd;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-morph-btn,
+  .session-logo-face {
+    transition: opacity 150ms ease;
+    transform: none !important;
+    filter: none !important;
+    animation: none !important;
+  }
+}
+
 .os-icon {
   display: inline-block;
   flex-shrink: 0;

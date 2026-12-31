@@ -94,7 +94,8 @@ pub fn export_conversation_summaries(
         return Ok(SqliteSyncStats::default());
     }
 
-    let mapper = PathMapper::new(os, &effective.home_dir, &config.workspaces);
+    let mapped_ws = crate::vault_sync::effective_workspaces_for_mapping(config);
+    let mapper = PathMapper::new(os, &effective.home_dir, &mapped_ws);
     let sanitizer = Sanitizer::from_config(&config.sanitizer)?;
 
     let local_rows = read_summary_rows(&conn)?;
@@ -111,10 +112,12 @@ pub fn export_conversation_summaries(
 
     let mut exported = 0usize;
     for mut row in local_rows {
-        row.workspace_uris = mapper.normalize_text(&row.workspace_uris);
-        row.app_data_dir = mapper.normalize_text(&row.app_data_dir);
+        row.workspace_uris = sanitizer.sanitize_str(&mapper.normalize_text(&row.workspace_uris)).content;
+        row.app_data_dir = sanitizer.sanitize_str(&mapper.normalize_text(&row.app_data_dir)).content;
         row.title = sanitizer.sanitize_str(&row.title).content;
         row.preview = sanitizer.sanitize_str(&row.preview).content;
+        row.agent_name = sanitizer.sanitize_str(&row.agent_name).content;
+        row.group_id = sanitizer.sanitize_str(&row.group_id).content;
 
         let should_replace = match merged.get(&row.conversation_id) {
             None => true,
@@ -183,7 +186,8 @@ pub fn import_conversation_summaries(
         return Ok(SqliteSyncStats::default());
     }
 
-    let mapper = PathMapper::new(os, &effective.home_dir, &config.workspaces);
+    let mapped_ws = crate::vault_sync::effective_workspaces_for_mapping(config);
+    let mapper = PathMapper::new(os, &effective.home_dir, &mapped_ws);
 
     let mut conn = Connection::open(&live_db)
         .map_err(|e| AgySyncError::Sqlite(format!("Failed to open local summaries DB: {e}")))?;

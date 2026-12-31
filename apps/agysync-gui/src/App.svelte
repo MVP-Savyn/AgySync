@@ -2,13 +2,15 @@
   import { onDestroy, onMount } from "svelte";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
-  import { openUrl } from "@tauri-apps/plugin-opener";
   import { disable as disableAutostart, enable as enableAutostart } from "@tauri-apps/plugin-autostart";
   import OnboardingWizard from "./lib/OnboardingWizard.svelte";
   import OsIcon from "./lib/OsIcon.svelte";
   import Titlebar from "./lib/Titlebar.svelte";
+  import antigravityLogo from "./assets/antigravity.svg";
   import {
     api,
+    openSafeHttpsUrl,
+    type AppSessionKind,
     type BundleProviderKind,
     type BundleRecord,
     type DashboardSnapshot,
@@ -17,14 +19,27 @@
     type NewerLocalFile,
     type OsKind,
     type ProjectsOverview,
+    type SessionQueueEvent,
     type TrayHealth,
     type UploadJob,
     type UploadJobStatus,
-    type UploadQueueFile,
   } from "./lib/api";
 
   type MainView = "projects" | "settings" | "conflicts";
+  const SESSION_STORAGE_KEY = "agysync:active-session";
 
+  function loadStoredSession(): AppSessionKind {
+    if (typeof window === "undefined") return "antigravity";
+    return window.localStorage.getItem(SESSION_STORAGE_KEY) === "opencode"
+      ? "opencode"
+      : "antigravity";
+  }
+
+  let activeSession = $state<AppSessionKind>(loadStoredSession());
+  let sessionSwitchSeq = 0;
+  let sessionPulse = $state(false);
+  let sessionPulseTimer: number | null = null;
+  let disposed = false;
   let snapshot = $state<DashboardSnapshot | null>(null);
   let projectsOverview = $state<ProjectsOverview | null>(null);
   let showOnboarding = $state(false);
@@ -329,7 +344,8 @@
       projectsOverview = await api.remapProjectLocation(
         proj.project_id,
         proj.name,
-        selected.trim()
+        selected.trim(),
+        activeSession
       );
       showToast("info", `Ubicación de '${proj.name}' actualizada.`);
     } catch (e) {
@@ -346,23 +362,44 @@
     return os;
   }
 
+  function activeBranchName(): string {
+    if (activeSession === "opencode") {
+      return snapshot?.config.opencode?.branch?.trim() || "OpenSync";
+    }
+    return snapshot?.config.git.branch?.trim() || "main";
+  }
+
   function githubRepoUrl(): string | null {
     const remote = snapshot?.config.git.remote_url?.trim();
+    let base: string | null = null;
     if (remote && remote.startsWith("https://github.com/")) {
-      return remote.replace(/\.git$/i, "");
+      base = remote.replace(/\.git$/i, "");
+    } else {
+      const user = snapshot?.config.auth.github_username?.trim();
+      const repo = snapshot?.config.git.repo_name?.trim();
+      if (user && repo) {
+        base = `https://github.com/${user}/${repo}`;
+      }
     }
-    const user = snapshot?.config.auth.github_username?.trim();
-    const repo = snapshot?.config.git.repo_name?.trim();
-    if (user && repo) {
-      return `https://github.com/${user}/${repo}`;
+    if (!base) return null;
+    if (activeSession === "opencode") {
+      return `${base}/tree/${encodeURIComponent(activeBranchName())}`;
     }
-    return null;
+    return base;
   }
 
   function githubRepoSlug(): string | null {
-    const url = githubRepoUrl();
-    if (!url) return null;
-    return url.replace(/^https:\/\/github\.com\//i, "");
+    const remote = snapshot?.config.git.remote_url?.trim();
+    let slug: string | null = null;
+    if (remote && remote.startsWith("https://github.com/")) {
+      slug = remote.replace(/\.git$/i, "").replace(/^https:\/\/github\.com\//i, "");
+    } else {
+      const user = snapshot?.config.auth.github_username?.trim();
+      const repo = snapshot?.config.git.repo_name?.trim();
+      if (user && repo) slug = `${user}/${repo}`;
+    }
+    if (!slug) return null;
+    return `${slug} · ${activeBranchName()}`;
   }
 
   async function openPrivateRepoInBrowser() {
@@ -372,7 +409,7 @@
       return;
     }
     try {
-      await openUrl(url);
+      await openSafeHttpsUrl(url, ["github.com"]);
     } catch (e) {
       showToast("error", `No se pudo abrir el navegador: ${String(e)}`);
     }
@@ -380,8 +417,14 @@
 
   function isGitHubRemote(remote: string | null | undefined): boolean {
     if (!remote) return false;
-    const lower = remote.trim().toLowerCase();
-    return lower.includes("github.com/") || lower.startsWith("git@github.com:");
+    const trimmed = remote.trim();
+    if (trimmed.toLowerCase().startsWith("git@github.com:")) return true;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.hostname.toLowerCase() === "github.com";
+    } catch {
+      return false;
+    }
   }
 
   async function openProjectGitHubLink(remote: string) {
@@ -390,7 +433,7 @@
     const cached = resolvedGitHubCache[key];
     if (cached) {
       try {
-        await openUrl(cached);
+        await openSafeHttpsUrl(cached, ["github.com", ".github.io"]);
       } catch (e) {
         showToast("error", `No se pudo abrir el navegador: ${String(e)}`);
       }
@@ -400,8 +443,11 @@
     openingGitHubRemote = key;
     try {
       const resolved = await api.resolveProjectGitHubUrl(key);
+      if (Object.keys(resolvedGitHubCache).length > 100) {
+        resolvedGitHubCache = {};
+      }
       resolvedGitHubCache[key] = resolved.url;
-      await openUrl(resolved.url);
+      await openSafeHttpsUrl(resolved.url, ["github.com", ".github.io"]);
     } catch (e) {
       showToast("error", `No se pudo abrir el enlace de GitHub: ${String(e)}`);
     } finally {
@@ -554,7 +600,7 @@
   async function archiveOldMachine(machine: MachineRecord) {
     archivingMachineId = machine.machine_id;
     try {
-      projectsOverview = await api.archiveMachine(machine.machine_id);
+      projectsOverview = await api.archiveMachine(machine.machine_id, activeSession);
       selectedMachineIds = selectedMachineIds.filter((id) => id !== machine.machine_id);
       archivingConfirmId = null;
       showToast(
@@ -705,7 +751,7 @@
     savingMachineName = true;
     try {
       await api.setPermanentMachineName(trimmed);
-      snapshot = await api.getSnapshot();
+      snapshot = await api.getSnapshot(activeSession);
       await loadProjects();
       showToast("info", `Equipo registrado como '${trimmed}'.`);
     } catch (e) {
@@ -747,9 +793,57 @@
     return healthLabels[primaryStatusKind()];
   }
 
+  function toggleSession() {
+    void switchSession(activeSession === "antigravity" ? "opencode" : "antigravity");
+  }
+
+  async function switchSession(next: AppSessionKind) {
+    if (next === activeSession) return;
+    const seq = ++sessionSwitchSeq;
+    activeSession = next;
+    sessionPulse = true;
+    if (sessionPulseTimer !== null) {
+      window.clearTimeout(sessionPulseTimer);
+    }
+    sessionPulseTimer = window.setTimeout(() => {
+      sessionPulseTimer = null;
+      if (seq === sessionSwitchSeq) sessionPulse = false;
+    }, 420);
+    if (typeof window !== "undefined") {
+      try {
+        window.localStorage.setItem(SESSION_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    projectsOverview = null;
+    expandedProjectId = null;
+    selectedMachineIds = [];
+    onlyRemoteFilter = false;
+    groupByMachine = false;
+    optimisticUploadingIds = [];
+    pendingOverwrite = null;
+    browserFallback = null;
+    archivingConfirmId = null;
+    selectedDownloadOs = {};
+    resolvedGitHubCache = {};
+    initialSyncing = false;
+    view = "projects";
+    await refresh(false);
+    if (seq !== sessionSwitchSeq) return;
+    if (snapshot?.authenticated && !snapshot.config.paused) {
+      if (next === "antigravity" || snapshot.config.opencode?.enabled) {
+        void runInitialBackgroundSync();
+      }
+    }
+  }
+
   async function loadProjects() {
+    const targetSession = activeSession;
+    const seq = sessionSwitchSeq;
     try {
-      const ov = await api.getProjectsOverview();
+      const ov = await api.getProjectsOverview(targetSession);
+      if (seq !== sessionSwitchSeq || targetSession !== activeSession) return;
       projectsOverview = ov;
       const nextSel: Record<string, OsKind> = { ...selectedDownloadOs };
       for (const proj of ov.projects) {
@@ -762,13 +856,17 @@
       }
       selectedDownloadOs = nextSel;
     } catch (e) {
+      if (seq !== sessionSwitchSeq || targetSession !== activeSession) return;
       showToast("error", String(e));
     }
   }
 
   async function refresh(isInitial = false) {
+    const targetSession = activeSession;
+    const seq = sessionSwitchSeq;
     try {
-      const snap = await api.getSnapshot();
+      const snap = await api.getSnapshot(targetSession);
+      if (seq !== sessionSwitchSeq || targetSession !== activeSession) return;
       snapshot = snap;
       if (!machineNameDraft.trim()) {
         machineNameDraft = snap.config.machine_name ?? snap.suggested_machine_name;
@@ -789,26 +887,34 @@
         void runInitialBackgroundSync();
       }
     } catch (e) {
+      if (seq !== sessionSwitchSeq || targetSession !== activeSession) return;
       showToast("error", String(e));
     }
   }
 
   async function runInitialBackgroundSync() {
     if (initialSyncing) return;
+    const targetSession = activeSession;
+    const seq = sessionSwitchSeq;
     initialSyncing = true;
     try {
-      await api.syncNow();
-      snapshot = await api.getSnapshot();
+      await api.syncNow(targetSession);
+      if (seq !== sessionSwitchSeq || targetSession !== activeSession) return;
+      snapshot = await api.getSnapshot(targetSession);
+      if (seq !== sessionSwitchSeq || targetSession !== activeSession) return;
       await loadProjects();
     } catch {
+      if (seq !== sessionSwitchSeq || targetSession !== activeSession) return;
       // Keep UI calm on offline startup; status pill reflects offline state cleanly
       try {
-        snapshot = await api.getSnapshot();
+        snapshot = await api.getSnapshot(targetSession);
       } catch {
         // Ignore
       }
     } finally {
-      initialSyncing = false;
+      if (seq === sessionSwitchSeq) {
+        initialSyncing = false;
+      }
     }
   }
 
@@ -825,16 +931,29 @@
 
   async function syncNow() {
     if (syncingNow) return;
+    const targetSession = activeSession;
+    const seq = sessionSwitchSeq;
     syncingNow = true;
     try {
-      await api.syncNow();
-      snapshot = await api.getSnapshot();
+      await api.syncNow(targetSession);
+      if (seq !== sessionSwitchSeq || targetSession !== activeSession) return;
+      snapshot = await api.getSnapshot(targetSession);
+      if (seq !== sessionSwitchSeq || targetSession !== activeSession) return;
       await loadProjects();
-      showToast("info", "Memoria y lista de proyectos actualizadas.");
+      showToast(
+        "info",
+        targetSession === "opencode"
+          ? "Sesiones y proyectos de OpenCode actualizados."
+          : "Memoria y lista de proyectos actualizadas."
+      );
     } catch (e) {
-      showToast("error", `No se pudo sincronizar: ${String(e)}`);
+      if (seq === sessionSwitchSeq) {
+        showToast("error", `No se pudo sincronizar: ${String(e)}`);
+      }
     } finally {
-      syncingNow = false;
+      if (seq === sessionSwitchSeq) {
+        syncingNow = false;
+      }
     }
   }
 
@@ -852,14 +971,22 @@
   }
 
   async function refreshRemotes() {
+    const targetSession = activeSession;
+    const seq = sessionSwitchSeq;
     syncingNow = true;
     try {
-      projectsOverview = await api.refreshRemoteTransfers();
-      snapshot = await api.getSnapshot();
+      const ov = await api.refreshRemoteTransfers(targetSession);
+      if (seq !== sessionSwitchSeq || targetSession !== activeSession) return;
+      projectsOverview = ov;
+      snapshot = await api.getSnapshot(targetSession);
     } catch (e) {
-      showToast("error", String(e));
+      if (seq === sessionSwitchSeq) {
+        showToast("error", String(e));
+      }
     } finally {
-      syncingNow = false;
+      if (seq === sessionSwitchSeq) {
+        syncingNow = false;
+      }
     }
   }
 
@@ -872,7 +999,7 @@
       optimisticUploadingIds = [...optimisticUploadingIds, proj.project_id];
     }
     try {
-      await api.enqueueProjectUpload(proj.project_id, provider, gofileConsent);
+      await api.enqueueProjectUpload(proj.project_id, provider, gofileConsent, activeSession);
     } catch (e) {
       optimisticUploadingIds = optimisticUploadingIds.filter((id) => id !== proj.project_id);
       showToast("error", String(e));
@@ -885,7 +1012,7 @@
     const targetIds = targets.map((p) => p.project_id);
     optimisticUploadingIds = Array.from(new Set([...optimisticUploadingIds, ...targetIds]));
     try {
-      await api.enqueueAllProjectsUpload(true);
+      await api.enqueueAllProjectsUpload(true, activeSession);
     } catch (e) {
       optimisticUploadingIds = optimisticUploadingIds.filter((id) => !targetIds.includes(id));
       showToast("error", String(e));
@@ -895,7 +1022,7 @@
   async function retryJob(jobId: string, gofileConsent: boolean) {
     busy = true;
     try {
-      await api.retryUploadJob(jobId, gofileConsent);
+      await api.retryUploadJob(jobId, gofileConsent, activeSession);
       await loadProjects();
     } catch (e) {
       showToast("error", String(e));
@@ -906,7 +1033,7 @@
 
   async function dismissJob(jobId: string) {
     try {
-      await api.dismissUploadJob(jobId);
+      await api.dismissUploadJob(jobId, activeSession);
       await loadProjects();
     } catch (e) {
       showToast("error", String(e));
@@ -918,7 +1045,7 @@
       optimisticUploadingIds = optimisticUploadingIds.filter((id) => id !== projectId);
     }
     try {
-      await api.cancelUploadJob(jobId);
+      await api.cancelUploadJob(jobId, activeSession);
       await loadProjects();
     } catch (e) {
       showToast("error", String(e));
@@ -935,7 +1062,7 @@
   async function cancelAllActiveUploads() {
     optimisticUploadingIds = [];
     try {
-      await api.cancelAllUploadJobs();
+      await api.cancelAllUploadJobs(activeSession);
       await loadProjects();
     } catch (e) {
       showToast("error", String(e));
@@ -955,7 +1082,8 @@
         bundle.source_os,
         destDir,
         forceOverwrite,
-        createBackup
+        createBackup,
+        activeSession
       );
       if (resp.kind === "needs_browser_fallback") {
         browserFallback = {
@@ -1031,7 +1159,8 @@
           req.localArchivePath,
           req.destDir,
           true,
-          createBackup
+          createBackup,
+          activeSession
         );
         if (outcome.status === "extracted") {
           pendingOverwrite = null;
@@ -1045,7 +1174,8 @@
           req.sourceOs,
           req.destDir,
           true,
-          createBackup
+          createBackup,
+          activeSession
         );
         if (resp.kind === "outcome" && resp.outcome.status === "extracted") {
           pendingOverwrite = null;
@@ -1077,7 +1207,8 @@
         selected,
         fb.destDir,
         false,
-        false
+        false,
+        activeSession
       );
       if (outcome.status === "needs_confirmation") {
         pendingOverwrite = {
@@ -1125,21 +1256,27 @@
   async function updateSimpleSetting(mutator: (cfg: DashboardSnapshot["config"]) => void) {
     if (!snapshot) return;
     // Clone plain config via Svelte 5 $state.snapshot so no reactive Proxy ever hits Tauri IPC
-    const nextConfig = structuredClone($state.snapshot(snapshot.config));
+    const prevConfig = structuredClone($state.snapshot(snapshot.config));
+    const nextConfig = structuredClone(prevConfig);
     mutator(nextConfig);
     snapshot.config = nextConfig;
     try {
       await api.saveConfig(nextConfig);
-      try {
-        if (nextConfig.autostart) {
-          await enableAutostart();
-        } else {
-          await disableAutostart();
+      if (prevConfig.autostart !== nextConfig.autostart) {
+        try {
+          if (nextConfig.autostart) {
+            await enableAutostart();
+          } else {
+            await disableAutostart();
+          }
+        } catch {
+          // Ignore autostart failures in dev mode outside installed binary
         }
-      } catch {
-        // Ignore autostart failures in dev mode outside installed binary
       }
     } catch (e) {
+      if (snapshot) {
+        snapshot.config = prevConfig;
+      }
       showToast("error", String(e));
     }
   }
@@ -1148,7 +1285,7 @@
     busy = true;
     try {
       await api.disconnectGitHub();
-      snapshot = await api.getSnapshot();
+      snapshot = await api.getSnapshot(activeSession);
       reopenedOnboarding = false;
       showOnboarding = true;
     } catch (e) {
@@ -1165,8 +1302,26 @@
   ) {
     busy = true;
     try {
-      await api.resolveConflict(relativePath, conflictCopyPath, strategy);
+      await api.resolveConflict(relativePath, conflictCopyPath, strategy, activeSession);
       await refresh();
+      if (unresolvedConflictsCount() === 0) {
+        view = "projects";
+      }
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function resolveAllConflicts(strategy: "keep_main" | "use_conflict" | "keep_both") {
+    busy = true;
+    try {
+      const count = await api.resolveAllConflicts(strategy, activeSession);
+      await refresh();
+      if (count > 0) {
+        showToast("info", `${count} conflicto(s) resuelto(s).`);
+      }
       if (unresolvedConflictsCount() === 0) {
         view = "projects";
       }
@@ -1184,10 +1339,18 @@
 
   onMount(async () => {
     await refresh(true);
-    unlistenRefresh = await listen("agysync:refresh", () => {
-      void refresh(false);
+    if (disposed) return;
+    const uRefresh = await listen("agysync:refresh", () => {
+      if (!disposed) void refresh(false);
     });
-    unlistenNav = await listen<string>("agysync:navigate", (ev) => {
+    if (disposed) {
+      uRefresh();
+      return;
+    }
+    unlistenRefresh = uRefresh;
+
+    const uNav = await listen<string>("agysync:navigate", (ev) => {
+      if (disposed) return;
       if (ev.payload === "settings") {
         view = "settings";
       } else if (ev.payload === "conflicts" && unresolvedConflictsCount() > 0) {
@@ -1196,8 +1359,15 @@
         view = "projects";
       }
     });
-    unlistenQueue = await listen<UploadQueueFile>("agysync:queue-update", (ev) => {
-      const queue = ev.payload;
+    if (disposed) {
+      uNav();
+      return;
+    }
+    unlistenNav = uNav;
+
+    const uQueue = await listen<SessionQueueEvent>("agysync:queue-update", (ev) => {
+      if (disposed || ev.payload.session !== activeSession) return;
+      const queue = ev.payload.queue;
       if (snapshot) {
         snapshot.upload_queue = queue;
         snapshot.active_uploads = queue.jobs.some((j) => isJobActive(j.status));
@@ -1207,15 +1377,24 @@
         projectsOverview.active_uploads = queue.jobs.some((j) => isJobActive(j.status));
       }
       if (optimisticUploadingIds.length > 0) {
-        const queuedOrFinished = new Set(queue.jobs.map((j) => j.project_id));
-        optimisticUploadingIds = optimisticUploadingIds.filter((id) => !queuedOrFinished.has(id));
+        const activeIds = new Set(
+          queue.jobs.filter((j) => isJobActive(j.status)).map((j) => j.project_id)
+        );
+        optimisticUploadingIds = optimisticUploadingIds.filter((id) => !activeIds.has(id));
       }
     });
+    if (disposed) {
+      uQueue();
+      return;
+    }
+    unlistenQueue = uQueue;
   });
 
   onDestroy(() => {
+    disposed = true;
     if (toastTimer !== null) window.clearTimeout(toastTimer);
     if (introTimer !== null) window.clearTimeout(introTimer);
+    if (sessionPulseTimer !== null) window.clearTimeout(sessionPulseTimer);
     unlistenRefresh?.();
     unlistenNav?.();
     unlistenQueue?.();
@@ -1269,12 +1448,43 @@
     <aside class="profile-pane" class:intro-centered={introPhase === "center"}>
       <div class="profile-brand" data-tauri-drag-region>
         <h2 class="profile-brand-title" data-tauri-drag-region>
-          <span class="brand-agy">Agy</span><span class="brand-sync">Sync</span>
+          <span class="brand-agy">{activeSession === "opencode" ? "Open" : "Agy"}</span><span class="brand-sync">Sync</span>
         </h2>
         <span class="profile-brand-os" data-tauri-drag-region>
           <OsIcon os={projectsOverview?.current_os ?? "windows"} size={11} />
           <span>{projectsOverview?.current_machine_name ?? snapshot.suggested_machine_name}</span>
         </span>
+
+        <button
+          type="button"
+          class="session-morph-btn"
+          class:is-opencode={activeSession === "opencode"}
+          class:pulsing={sessionPulse}
+          title={activeSession === "antigravity"
+            ? "Sesión Antigravity (main) · Clic para cambiar a OpenCode"
+            : "Sesión OpenCode (OpenSync) · Clic para cambiar a Antigravity"}
+          aria-label={activeSession === "antigravity"
+            ? "Cambiar a sesión de OpenCode"
+            : "Cambiar a sesión de Antigravity"}
+          onclick={toggleSession}
+        >
+          <span class="session-morph-stage" aria-hidden="true">
+            <span class="session-logo-face agy-face" class:visible={activeSession === "antigravity"}>
+              <img src={antigravityLogo} alt="" class="session-logo-img" draggable="false" />
+            </span>
+            <span class="session-logo-face oc-face" class:visible={activeSession === "opencode"}>
+              <svg
+                class="session-logo-svg"
+                viewBox="0 0 240 300"
+                fill="none"
+                xmlns="http://www.w3.org/2000/svg"
+              >
+                <path d="M180 240H60V120H180V240Z" class="oc-inner" />
+                <path d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z" class="oc-frame" />
+              </svg>
+            </span>
+          </span>
+        </button>
       </div>
 
       <div class="profile-center">
@@ -1350,7 +1560,13 @@
             {primaryStatusText()}
           </span>
 
-          {#if snapshot.antigravity_detected}
+          {#if activeSession === "opencode"}
+            {#if snapshot.opencode_detected}
+              <span class="pill">OpenCode listo</span>
+            {:else}
+              <span class="pill offline_queued">OpenCode no detectado</span>
+            {/if}
+          {:else if snapshot.antigravity_detected}
             <span class="pill">Antigravity listo</span>
           {:else}
             <span class="pill offline_queued">Antigravity no detectado</span>
@@ -2139,7 +2355,14 @@
             </div>
             <p style="margin: 0 0 10px">{browserFallback.reason}</p>
             <div class="row">
-              <button class="btn btn-primary btn-sm" onclick={() => openUrl(browserFallback!.downloadPage)}>
+              <button
+                class="btn btn-primary btn-sm"
+                onclick={() => {
+                  void openSafeHttpsUrl(browserFallback!.downloadPage, [".gofile.io"]).catch((e) =>
+                    showToast("error", `No se pudo abrir el enlace: ${String(e)}`)
+                  );
+                }}
+              >
                 Abrir enlace
               </button>
               <button class="btn btn-sm" disabled={syncingNow} onclick={pickDownloadedGofileArchive}>
@@ -2259,16 +2482,32 @@
           <div class="projects-header-center" data-tauri-drag-region>
             <h2 class="projects-title" data-tauri-drag-region>Conflictos</h2>
           </div>
-          <div class="projects-header-right" data-tauri-drag-region></div>
+          <div class="projects-header-right" data-tauri-drag-region>
+            {#if unresolvedConflictsCount() > 1}
+              <button
+                class="btn btn-primary btn-sm"
+                disabled={busy}
+                title="Mantener la versión actual en todos los conflictos"
+                onclick={() => resolveAllConflicts("keep_main")}
+              >
+                Mantener todas
+              </button>
+            {/if}
+          </div>
         </header>
 
         <div class="project-list">
           {#each snapshot.state.conflicts.filter((c) => !c.resolved) as c}
+            {@const sameOs = Boolean(projectsOverview && c.source_os === projectsOverview.current_os)}
             <div class="project-row" style="align-items: flex-start; flex-direction: column">
               <div>
                 <div class="project-name">{c.relative_path}</div>
                 <div class="project-meta">
-                  Editado en {osLabel(c.source_os)} · {formatRelativeTime(c.detected_at)}
+                  {#if sameOs}
+                    Detectado en este equipo ({osLabel(c.source_os)}) · {formatRelativeTime(c.detected_at)}
+                  {:else}
+                    Editado en {osLabel(c.source_os)} · {formatRelativeTime(c.detected_at)}
+                  {/if}
                 </div>
               </div>
               <div class="row" style="margin-top: 8px">
@@ -2284,7 +2523,7 @@
                   disabled={busy}
                   onclick={() => resolveConflict(c.relative_path, c.conflict_copy_path, "use_conflict")}
                 >
-                  Usar versión del otro equipo
+                  {sameOs ? "Usar copia guardada" : "Usar versión del otro equipo"}
                 </button>
                 <button
                   class="btn btn-ghost btn-sm"
@@ -2483,6 +2722,40 @@
                 <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
               </svg>
             </button>
+          </div>
+
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">Sincronización de OpenCode</div>
+              <div class="setting-desc">
+                Sincroniza configuración, sesiones y proyectos de OpenCode en la rama
+                <span class="mono">{snapshot.config.opencode?.branch ?? "OpenSync"}</span>.
+              </div>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={snapshot.config.opencode?.enabled ?? true}
+                onchange={(e) => {
+                  const v = e.currentTarget.checked;
+                  void updateSimpleSetting((c) => {
+                    if (!c.opencode) {
+                      c.opencode = {
+                        enabled: v,
+                        branch: "OpenSync",
+                        config_dir_override: null,
+                        data_dir_override: null,
+                        sync_config: true,
+                        sync_sessions_db: true,
+                      };
+                    } else {
+                      c.opencode.enabled = v;
+                    }
+                  });
+                }}
+              />
+              <span class="switch-track"></span>
+            </label>
           </div>
 
           <div class="setting-row">

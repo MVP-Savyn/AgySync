@@ -272,19 +272,33 @@ pub fn resolve_github_client_secret() -> Option<String> {
 /// Resolve optional stateless OAuth token-exchange proxy URL (e.g. a Cloudflare Worker)
 /// so release builds can use loopback PKCE without baking `client_secret` into binaries.
 pub fn resolve_oauth_exchange_url() -> Option<String> {
-    if let Ok(env_url) = std::env::var("AGYSYNC_OAUTH_EXCHANGE_URL") {
+    let raw = if let Ok(env_url) = std::env::var("AGYSYNC_OAUTH_EXCHANGE_URL") {
         let trimmed = env_url.trim();
         if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+            Some(trimmed.to_string())
+        } else {
+            None
         }
-    }
-    if let Some(baked) = option_env!("AGYSYNC_OAUTH_EXCHANGE_URL") {
+    } else if let Some(baked) = option_env!("AGYSYNC_OAUTH_EXCHANGE_URL") {
         let trimmed = baked.trim();
         if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+            Some(trimmed.to_string())
+        } else {
+            None
         }
-    }
-    None
+    } else {
+        None
+    };
+    raw.filter(|u| {
+        #[cfg(any(test, debug_assertions))]
+        {
+            u.starts_with("https://") || u.starts_with("http://127.0.0.1")
+        }
+        #[cfg(not(any(test, debug_assertions)))]
+        {
+            u.starts_with("https://")
+        }
+    })
 }
 
 /// Resolve local loopback callback port for automatic browser OAuth (`http://127.0.0.1:<port>/callback`).
@@ -477,18 +491,35 @@ impl LoopbackOAuthServer {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = Vec::with_capacity(2048);
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&chunk[..n]);
+                                if req_buf
+                                    .windows(4)
+                                    .any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() >= 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if req_buf.is_empty() {
                         continue;
                     }
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = String::from_utf8_lossy(&req_buf);
                     let first_line = req.lines().next().unwrap_or("");
                     let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let (req_path, query) = target.split_once('?').unwrap_or((target, ""));
 
-                    // Ignore browser housekeeping requests (e.g. /favicon.ico)
-                    if !target.starts_with("/callback") && !target.starts_with("/?") {
+                    // Ignore browser housekeeping requests (e.g. /favicon.ico) and unexpected paths.
+                    if req_path != "/callback" && !(req_path == "/" && !query.is_empty()) {
                         let _ = stream.write_all(
                             b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
                         );
@@ -496,8 +527,20 @@ impl LoopbackOAuthServer {
                         continue;
                     }
 
-                    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
                     let params = parse_query_params(query);
+
+                    // Always validate CSRF `state` BEFORE honoring `error` so stray local tabs cannot abort login.
+                    let received_state = params.get("state").map(String::as_str).unwrap_or("");
+                    if received_state != expected_state {
+                        write_html_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "Enlace de verificación inválido",
+                            "Esta solicitud no coincide con la sesión activa de agysync. Vuelve a la aplicación e inténtalo de nuevo.",
+                            false,
+                        );
+                        continue;
+                    }
 
                     if let Some(err_code) = params.get("error") {
                         let desc = params
@@ -514,18 +557,6 @@ impl LoopbackOAuthServer {
                         return Err(AgySyncError::Auth(format!(
                             "GitHub no completó la autorización: {desc}"
                         )));
-                    }
-
-                    let received_state = params.get("state").map(String::as_str).unwrap_or("");
-                    if received_state != expected_state {
-                        write_html_response(
-                            &mut stream,
-                            "400 Bad Request",
-                            "Enlace de verificación inválido",
-                            "Esta solicitud no coincide con la sesión activa de agysync. Vuelve a la aplicación e inténtalo de nuevo.",
-                            false,
-                        );
-                        continue;
                     }
 
                     if let Some(code) = params.get("code").filter(|c| !c.is_empty()) {
@@ -901,7 +932,12 @@ impl GitHubAuthClient {
         repo_name: &str,
     ) -> Result<EnsureRepoResult> {
         let user = self.get_authenticated_user(token)?;
-        let check_url = format!("{}/repos/{}/{}", self.api_base, user.login, repo_name);
+        let check_url = format!(
+            "{}/repos/{}/{}",
+            self.api_base,
+            crate::providers::github_releases::url_encode_component(&user.login),
+            crate::providers::github_releases::url_encode_component(repo_name)
+        );
 
         #[derive(Deserialize)]
         struct RepoDto {
@@ -1035,10 +1071,13 @@ pub fn ensure_vault_not_empty(
     token: Option<&str>,
     allow_local_only: bool,
 ) -> Result<()> {
+    let _vault_lock =
+        crate::locking::SyncLock::acquire_with_timeout(effective, Duration::from_secs(15))?;
+    let branch = config.branch_for(effective.session);
     let git = GitEngine::new(&effective.vault_dir);
-    git.ensure_initialized(&config.git.branch, config.git.remote_url.as_deref())?;
+    git.ensure_initialized(branch, config.git.remote_url.as_deref())?;
 
-    let has_commits = !git.recent_commits(1).unwrap_or_default().is_empty();
+    let has_commits = git.has_head_commit();
     if !has_commits {
         let transfers_path = effective.transfers_file();
         if !transfers_path.exists() {
@@ -1049,7 +1088,7 @@ pub fn ensure_vault_not_empty(
         }
         let _ = git.commit_all("agysync: initialize sync repository")?;
         if !allow_local_only && config.git.remote_url.is_some() {
-            let _ = git.push(&config.git.branch, token);
+            let _ = git.push(branch, token);
         }
     }
     Ok(())

@@ -1,12 +1,14 @@
 use crate::auth::USER_AGENT;
+use crate::config::{is_allowed_https_url, validate_single_filename};
 use crate::error::{AgySyncError, Result};
 use crate::manifest::sha256_file;
 use crate::models::GofileBundleRef;
+use crate::providers::github_releases::url_encode_component;
 use reqwest::blocking::multipart::{Form, Part};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use std::fs::{self, File};
-use std::io::{self, BufWriter};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,7 +45,7 @@ impl GofileClient {
     ) -> Result<Self> {
         let http = Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(600))
+            .connect_timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| AgySyncError::Transfer(format!("Failed to build Gofile HTTP client: {e}")))?;
 
@@ -116,6 +118,15 @@ impl GofileClient {
             Some(u) => u.clone(),
             None => {
                 let server = self.pick_best_server()?;
+                if server.is_empty()
+                    || !server
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                {
+                    return Err(AgySyncError::Transfer(format!(
+                        "Gofile returned invalid upload server name: '{server}'"
+                    )));
+                }
                 format!("https://{server}.gofile.io/contents/uploadfile")
             }
         };
@@ -214,6 +225,17 @@ impl GofileClient {
                 "Gofile delete returned HTTP {status}: {body}"
             )));
         }
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<serde_json::Value>() {
+                if let Some(st) = val.get("status").and_then(|v| v.as_str()) {
+                    if st != "ok" {
+                        return Err(AgySyncError::Transfer(format!(
+                            "Gofile delete returned status '{st}'"
+                        )));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -227,8 +249,13 @@ impl GofileClient {
         dest_dir: &Path,
     ) -> Result<GofileDownloadOutcome> {
         fs::create_dir_all(dest_dir).map_err(|e| AgySyncError::io_path(dest_dir, e))?;
+        let safe_name = validate_single_filename(expected_filename)?;
 
-        let meta_url = format!("{}/contents/{}", self.api_base, gofile_ref.folder_id);
+        let meta_url = format!(
+            "{}/contents/{}",
+            self.api_base,
+            url_encode_component(&gofile_ref.folder_id)
+        );
         let mut req = self.http.get(&meta_url);
         if !gofile_ref.guest_token.is_empty() {
             req = req.bearer_auth(&gofile_ref.guest_token);
@@ -271,12 +298,20 @@ impl GofileClient {
         let Some(link) = direct_link else {
             return Ok(GofileDownloadOutcome::ManualBrowserFallback {
                 download_page: gofile_ref.download_page.clone(),
-                expected_filename: expected_filename.to_string(),
+                expected_filename: safe_name,
                 reason: "Gofile free tier requires opening the download page in browser".to_string(),
             });
         };
 
-        let out_path = dest_dir.join(expected_filename);
+        if !is_allowed_https_url(link, &[".gofile.io"]) {
+            return Ok(GofileDownloadOutcome::ManualBrowserFallback {
+                download_page: gofile_ref.download_page.clone(),
+                expected_filename: safe_name,
+                reason: "Gofile direct link did not pass HTTPS host verification".to_string(),
+            });
+        }
+
+        let out_path = dest_dir.join(&safe_name);
         let tmp_path = out_path.with_extension("downloading");
         let mut dl_req = self.http.get(link);
         if !gofile_ref.guest_token.is_empty() {
@@ -288,24 +323,29 @@ impl GofileClient {
             Ok(r) => {
                 return Ok(GofileDownloadOutcome::ManualBrowserFallback {
                     download_page: gofile_ref.download_page.clone(),
-                    expected_filename: expected_filename.to_string(),
+                    expected_filename: safe_name,
                     reason: format!("Gofile direct link returned HTTP {}", r.status()),
                 });
             }
             Err(e) => {
                 return Ok(GofileDownloadOutcome::ManualBrowserFallback {
                     download_page: gofile_ref.download_page.clone(),
-                    expected_filename: expected_filename.to_string(),
+                    expected_filename: safe_name,
                     reason: e.to_string(),
                 });
             }
         };
 
-        {
-            let file = File::create(&tmp_path).map_err(|e| AgySyncError::io_path(&tmp_path, e))?;
+        let stream_res = (|| -> io::Result<()> {
+            let file = File::create(&tmp_path)?;
             let mut writer = BufWriter::with_capacity(256 * 1024, file);
-            io::copy(&mut dl_resp, &mut writer)
-                .map_err(|e| AgySyncError::Transfer(format!("Gofile stream failed: {e}")))?;
+            io::copy(&mut dl_resp, &mut writer)?;
+            writer.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = stream_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AgySyncError::Transfer(format!("Gofile stream failed: {e}")));
         }
 
         let actual = sha256_file(&tmp_path)?;
@@ -313,15 +353,23 @@ impl GofileClient {
             let _ = fs::remove_file(&tmp_path);
             return Ok(GofileDownloadOutcome::ManualBrowserFallback {
                 download_page: gofile_ref.download_page.clone(),
-                expected_filename: expected_filename.to_string(),
+                expected_filename: safe_name,
                 reason: "Direct response was not the expected archive (browser page required)".to_string(),
             });
         }
 
-        if out_path.exists() {
-            let _ = fs::remove_file(&out_path);
+        if let Err(e) = fs::rename(&tmp_path, &out_path) {
+            if out_path.exists() {
+                let _ = fs::remove_file(out_path.as_path());
+                fs::rename(&tmp_path, &out_path).map_err(|e2| {
+                    let _ = fs::remove_file(&tmp_path);
+                    AgySyncError::io_path(&out_path, e2)
+                })?;
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(AgySyncError::io_path(&out_path, e));
+            }
         }
-        fs::rename(&tmp_path, &out_path).map_err(|e| AgySyncError::io_path(&out_path, e))?;
         Ok(GofileDownloadOutcome::Downloaded(out_path))
     }
 }
@@ -335,7 +383,8 @@ pub fn watch_downloads_for_file(
     timeout: Duration,
 ) -> Result<Option<PathBuf>> {
     let deadline = Instant::now() + timeout;
-    let candidate = downloads_dir.join(expected_filename);
+    let safe_name = validate_single_filename(expected_filename)?;
+    let candidate = downloads_dir.join(safe_name);
 
     while Instant::now() < deadline {
         if candidate.is_file() {

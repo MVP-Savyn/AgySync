@@ -4,9 +4,9 @@
   import { cubicOut } from "svelte/easing";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { open as openFolderDialog } from "@tauri-apps/plugin-dialog";
-  import { openUrl } from "@tauri-apps/plugin-opener";
   import {
     api,
+    openSafeHttpsUrl,
     type DashboardSnapshot,
     type OnboardingAuthEvent,
   } from "./api";
@@ -62,11 +62,16 @@
 
   let unlistenAuth: UnlistenFn | null = null;
   let autoAdvanceTimer: number | null = null;
+  let disposed = false;
 
   const progressPercent = $derived((step / 6) * 100);
   const transitionDuration = $derived(prefersReducedMotion ? 0 : 240);
 
   function goToStep(next: Step) {
+    if (autoAdvanceTimer !== null) {
+      window.clearTimeout(autoAdvanceTimer);
+      autoAdvanceTimer = null;
+    }
     direction = next >= step ? 1 : -1;
     step = next;
     if (next === 4) {
@@ -120,13 +125,6 @@
 
     try {
       const res = await api.startOnboardingGitHubLogin(forceBrowserPrompt);
-
-      if (res.mode === "system_browser_helper") {
-        // System authenticator (GitHub CLI / Git Credential Manager) handles login in the background
-        // and emits `agysync:onboarding-auth` automatically upon completion.
-        return;
-      }
-
       authUrl = res.authorize_url;
 
       if (res.mode === "device_flow") {
@@ -139,14 +137,14 @@
           authCodeCopied = false;
         }
         try {
-          await openUrl(res.authorize_url);
+          await openSafeHttpsUrl(res.authorize_url, ["github.com"]);
         } catch {
           // User can click the reopen link below if OS browser open fails
         }
         scheduleDevicePoll(res.device_code, Math.max(res.interval, 5) * 1000);
       } else {
         try {
-          await openUrl(res.authorize_url);
+          await openSafeHttpsUrl(res.authorize_url, ["github.com"]);
         } catch {
           // User can click the reopen link below
         }
@@ -158,10 +156,12 @@
   }
 
   function scheduleDevicePoll(deviceCode: string, delayMs: number) {
+    if (disposed) return;
     devicePollTimer = window.setTimeout(async () => {
-      if (!authWaiting || authDeviceCode !== deviceCode) return;
+      if (disposed || !authWaiting || authDeviceCode !== deviceCode) return;
       try {
         const poll = await api.pollOnboardingDeviceAuth(deviceCode);
+        if (disposed || !authWaiting || authDeviceCode !== deviceCode) return;
         if (poll.status === "authorized") {
           authWaiting = false;
           authUserCode = null;
@@ -180,6 +180,7 @@
           authError = "Se canceló el permiso en GitHub. Puedes intentarlo de nuevo cuando quieras.";
         }
       } catch (e) {
+        if (disposed) return;
         authWaiting = false;
         authError = String(e);
       }
@@ -189,7 +190,7 @@
   async function reopenAuthTab() {
     if (!authUrl) return;
     try {
-      await openUrl(authUrl);
+      await openSafeHttpsUrl(authUrl, ["github.com"]);
     } catch {
       authError = "No pudimos abrir el navegador automáticamente. Copia el enlace de abajo o inténtalo de nuevo.";
     }
@@ -359,7 +360,12 @@
     if (finishedSnapshot) {
       onFinished(finishedSnapshot);
     } else {
-      void api.getSnapshot().then((snap) => onFinished(snap));
+      void api
+        .getSnapshot()
+        .then((snap) => onFinished(snap))
+        .catch((e) => {
+          folderError = `No pudimos abrir el panel principal: ${String(e)}`;
+        });
     }
   }
 
@@ -371,7 +377,8 @@
     machineNameLocked = persistedName.length > 0;
     signedInUsername = snapshot.authenticated ? snapshot.config.auth.github_username : null;
 
-    unlistenAuth = await listen<OnboardingAuthEvent>("agysync:onboarding-auth", (ev) => {
+    const unsub = await listen<OnboardingAuthEvent>("agysync:onboarding-auth", (ev) => {
+      if (disposed) return;
       const payload = ev.payload;
       authWaiting = false;
       if (payload.ok) {
@@ -383,13 +390,20 @@
           payload.error ?? "No se pudo completar el inicio de sesión. Inténtalo de nuevo.";
       }
     });
+    if (disposed) {
+      unsub();
+    } else {
+      unlistenAuth = unsub;
+    }
   });
 
   onDestroy(() => {
+    disposed = true;
     clearTimers();
     unlistenAuth?.();
     if (authWaiting) {
-      void api.cancelOnboardingGitHubLogin();
+      authWaiting = false;
+      void api.cancelOnboardingGitHubLogin().catch(() => {});
     }
   });
 </script>
